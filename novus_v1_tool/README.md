@@ -9,10 +9,11 @@ What is known about the bus is in [docs/novus_panel_settings_reference.md](docs/
 | Path | What |
 |---|---|
 | `novus_bus.py` | bus logic used by the GUI and the keep-alive (framing, parser, recording, replay; until 17.12.2026 `novus_join03.py`), and a CLI: dry runs (passive recording), joining a scan address, accessory ack mode (`--ack-only`, `--poll-reply`), replay of recordings (`--replay`) |
-| `novus_gui.py` | Browser GUI (NiceGUI): live status, fault code, polls per address, the 16 panel records, one accessory (07 EWT-Klappe, or 06 Heizregister as a test), writing one record |
+| `novus_gui.py` | Browser GUI (NiceGUI): live status, fault code, polls per address, the 16 panel records, one accessory (07 EWT-Klappe, or 06 Heizregister as a test) or the panel role 02, writing one record |
 | `novus_keepalive.py` | keep-alive for `07`: runs next to the GUI / Home Assistant on its own converter connection and answers `07` only while nobody else does (takes over after 2 missed polls; while active it stays silent on one poll every 5 s to find out whether the real client is back). `--replay` for recordings |
 | `test_keepalive.py` | its tests against a simulated master (`.venv/bin/python -m unittest test_keepalive`) |
 | `test_accessory.py` | tests for the accessory addresses `07` and `06`, with replay of the local recordings |
+| `test_panel.py` | tests for the panel role `02` against a simulated master, and replays that compare our answers with the original panel's |
 | `novus_realcom.py` | REAL_COM decoder (copy of `custom_components/novus300bus/realcom.py`, keep both equal) |
 | `novus_timing.py`, `novus_probe.py`, `novus_realcom_probe.py` | earlier timing, protocol and converter probes |
 | `docs/` | protocol reference and the issue draft |
@@ -47,6 +48,27 @@ sh ~/novus_v1_tool/deploy/install_keepalive.sh --send   # then for real
 ```
 
 Only one keep-alive may run: stop the one on the Mac first.
+
+## Test drive as the panel (`02`) – not yet run on the unit
+
+The GUI can take the place of the original TFT panel: Accessory **"02 panel (original unplugged!)"**. In this role it:
+
+- **listens first:** it answers only after 2 polls to `02` went unanswered (Resume skips this, only for a restart with the panel already unplugged);
+- **does the panel's job:** answers every poll (`02 10`), acks every page (also the 16-page dump at power-on), and writes record 00 exactly as the panel does: levels 1–3, boost, away, automatic, standby, and **on from standby** (`00 00`, possible because the master polls `02` in standby). Stages need run 1; in standby only "on" is offered;
+- **writes back like the panel:** a clock setting (byte 1 = `01`, e.g. Home Assistant's time sync from `07`) after about 1 s byte for byte, and a mode 1–6 that another device set after about 1.5 s;
+- **falls silent** at the first answer at `02` that is not ours (the converter does not echo our own frames) and stays silent until "Answer as 02 again". The status line shows the state and how many polls to `02` nobody answered.
+
+Replays of five recordings (one of 8 h) give the same answers as the original panel; the only differences are our write-backs, about 1 s earlier than the panel's. Not supported: the time program (record 10), the panel's menus for other settings (use "Write one record").
+
+Steps, each with a fresh log name:
+
+1. **Panel connected, Accessory off:** short dry run as a reference.
+2. **Mains off, unplug the panel, mains on, Accessory off (listen only):** record what the master does when `02` is silent: the "poll 02 not answered by anyone" lines (repeat times), the fault code, which devices are still polled. Never recorded so far. Also note how the unit behaves without its panel.
+3. **Accessory 02, Send on, Connect:** "we are the panel now", unanswered polls stop rising, fault `00`.
+4. **Modes:** a level, then standby, then on (mode 0), with a few minutes in between.
+5. **Mains off/on with the GUI running:** the power-on dump is acked and the unit starts as before.
+
+If EWT-Klappe is ticked, `07` must stay answered the whole time (keep-alive or Home Assistant; the GUI answers only `02` in this role). If the GUI stops while it is the panel, nothing answers `02`: mains off, plug the panel back in, mains on. Plug the panel in or out only with the mains off, and never with the GUI answering as `02`.
 
 ## Safety rules (learned the hard way)
 

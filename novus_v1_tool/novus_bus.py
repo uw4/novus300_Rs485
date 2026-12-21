@@ -394,7 +394,19 @@ class Session:
     """The bus logic, shared by live mode and --replay."""
 
     def __init__(self, addrs: list[int], send: bool, event, pages_out=None, ack_only: bool = False,
-                 poll_reply: bytes | None = None, resume: bool = False) -> None:
+                 poll_reply: bytes | None = None, resume: bool = False, panel: bool = False) -> None:
+        # Panel role: answer as 02 in place of the original TFT panel (unplugged). States:
+        #   "listen"  first make sure nobody else answers 02: 2 polls to 02 must go unanswered;
+        #   "active"  we are the panel: answer polls, ack pages, write record 00 as the panel does;
+        #   "silent"  another device answered at 02: never send again until panel_take_over().
+        self.panel = panel
+        self.panel_state = ("active" if resume else "listen") if panel else None
+        self.panel_unanswered = 0  # polls to 02 that nobody answered while we were listening
+        self.p02_poll_t: float | None = None  # a poll to 02 whose answer (from anyone) is still awaited
+        self.p02_missed = 0  # polls to 02 that nobody answered (any role, e.g. listen-only with the panel unplugged)
+        self.p02_last_miss: float | None = None
+        self.echo: dict | None = None  # panel: record 00 write-back due, see panel_page00()
+        self.own00_t = -1e9  # panel: when our last record 00 went out (the master's copy of it is not echoed)
         self.resume = resume  # accessory already ticked (host restart): answer polls without waiting for pages
         self.pause_until = 0.0  # test: answer nothing (polls, pages, grants) until this time (ms)
         self.pause_missed = 0
@@ -454,6 +466,8 @@ class Session:
         address, as the fan slave does (01 02 04 28 05). States: pending -> requested -> sent, or failed."""
         if writer not in self.mine or not 1 <= len(data) <= 16:
             raise ValueError("writer must be one of our addresses and data 1-16 bytes")
+        if self.panel and data_page == 0x00:
+            self.echo = None
         job = dict(state="pending", writer=writer, req_page=req_page, dest=dest,
                    data_page=data_page, data=bytes(data), t=now)
         if queue:
@@ -553,6 +567,7 @@ class Session:
             dest, _, kind = frame[:3]
             payload = frame[3:-1]
             self.stats[f"{dest:02x}:{kind:02x}"] += 1
+            self.watch_02(frame, now)
             if self.frame_hook:
                 self.frame_hook(frame, now)
             if self.probe and self.probe.active:
@@ -645,6 +660,63 @@ class Session:
             self.event(f"page {page:02x} to {dest:02x} changed: {diff}")
             self.log_page(now, dest, page, data, "  # changed")
 
+    def watch_02(self, frame: bytes, now: float) -> None:
+        """Who answers polls to 02? A reply to 01 from 02 that we received is not ours: the converter does
+        not echo our own frames. In the panel role that means another panel is on the bus."""
+        dest, _, kind = frame[:3]
+        foreign = dest == 0x01 and kind in (0x02, 0x04) and (kind == 0x04 and self.granted == 0x02
+                                                            or kind == 0x02 and frame[3] & 0x07 == 0x02)
+        if self.p02_poll_t is not None:
+            answered_by_us = self.panel_state == "active" and self.send_ok
+            if not foreign and not answered_by_us:
+                self.p02_missed += 1
+                gap = None if self.p02_last_miss is None else now - self.p02_last_miss
+                self.p02_last_miss = now
+                if self.p02_missed <= 20 or self.p02_missed % 50 == 0:
+                    self.event(f"poll 02 not answered by anyone (#{self.p02_missed}"
+                               + (f", {gap / 1000:.2f} s after the last one)" if gap is not None else ")"))
+                if self.panel_state == "listen":
+                    self.panel_unanswered += 1
+                    if self.panel_unanswered >= 2:
+                        self.panel_state = "active"
+                        self.event("PANEL 02: two polls to 02 went unanswered - we are the panel now")
+            self.p02_poll_t = None
+        if dest == 0x02 and kind == 0x01:
+            self.p02_poll_t = now
+        if foreign and self.panel and self.panel_state != "silent":
+            self.panel_state = "silent"
+            if self.write_job and self.write_job["state"] in ("pending", "requested"):
+                self.write_job.update(state="failed", t=now)
+            self.echo = None
+            self.event(f"PANEL 02: ANOTHER DEVICE ANSWERS AT 02 ({frame.hex(' ')}) - we stay silent. Unplug the "
+                       "original panel (mains off) before answering as 02 again.")
+
+    @property
+    def send_ok(self) -> bool:
+        """Our replies really go out (the GUI sets send_enabled; replays and dry runs do not send)."""
+        return getattr(self, "send_enabled", self.send)
+
+    def panel_take_over(self) -> None:
+        """Answer as 02 again after a foreign answer (the user unplugged the original panel)."""
+        if self.panel:
+            self.panel_state, self.panel_unanswered = "listen", 0
+            self.event("PANEL 02: listening again; answering after 2 unanswered polls to 02")
+
+    def panel_page00(self, old: bytes | None, data: bytes, now: float) -> None:
+        """The panel writes record 00 back by itself (seen on the unit): a clock setting (byte 1 = 01) after
+        about 1 s, byte for byte; a mode 1-6 that someone else set while running after 1-3 s, with the
+        bus time. Copies of our own writes are not echoed."""
+        if now - self.own00_t < 5000:
+            return
+        before = old[8] if old is not None else (self.state[0] if self.state else None)  # else the clock's mode
+        if data[0] == 0x01:
+            self.echo = dict(due=now + 1100, data=bytes(data), what="clock setting")
+        elif before is not None and data[8] != before and data[9] == 1 and 1 <= data[8] <= 6:
+            self.echo = dict(due=now + 1500, mode=data[8], what=f"mode {data[8]} set by another device")
+        else:
+            return
+        self.event(f"PANEL 02: will write record 00 back ({self.echo['what']}), as the original panel does")
+
     def arm_03(self, payload: bytes | None) -> None:
         """Test: answer 03 with `payload` (e.g. 03 01 00) from its next (scan) poll on. Once answered,
         03 is registered with the master and must keep answering until the next mains reset."""
@@ -690,6 +762,16 @@ class Session:
                 return None
             self.event(f"PAUSE ended: {self.pause_missed} polls to us not answered; answering again")
             self.pause_until = 0.0
+        if self.panel and self.panel_state != "active":
+            return None  # listening first, or another panel answers 02
+        if self.panel and kind == 0x04 and frame[3] == 0x00 and len(frame) == 21:
+            self.panel_page00(self.tracker.pages.get(dest, {}).get(0x00), frame[4:-1], now)
+        echo = self.echo
+        if (self.panel and kind == 0x01 and echo and now >= echo["due"] and self.clock_payload is not None
+                and not (self.write_job and self.write_job["state"] in ("pending", "requested"))):
+            self.echo = None
+            data = echo.get("data") or mode_record(self.clock_payload, echo["mode"])
+            self.request_write(dest, 0x00, 0x01, 0x00, data, now)
         if kind == 0x01 and self.ack_only and self.poll_reply is None:
             if n <= 6 or n % 50 == 0:
                 self.event(f"poll {d} #{n}: NOT answered (--ack-only)")
@@ -759,6 +841,8 @@ class Session:
             if frame[3:5] == bytes((job["req_page"], 0x10)):
                 data_frame = build(job["dest"], 0x04, bytes((job["data_page"],)) + job["data"])
                 job.update(state="sent", t=now)
+                if job["data_page"] == 0x00 and len(job["data"]) == 16:
+                    self.own00_t = now
                 self.event(f"WRITE: grant {frame.hex(' ')} -> data {data_frame.hex(' ')}")
                 if job.get("tick") and not self.resume:
                     self.resume = True  # EWT now ticked: we are the accessory, answer its polls
