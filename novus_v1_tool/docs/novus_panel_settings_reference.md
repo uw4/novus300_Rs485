@@ -171,7 +171,7 @@ The total counter went from `2b 14` (20:43) at 01:08:03 to `2c 14` at 01:09:47 a
 | Rec | Payload (after the record byte) | Content |
 |---|---|---|
 | 00 | `00 03 00 16 00 0e 0c 1a 01 …` | **Timestamp, binary `[00] s m h wd d m y [01]`** = 14.12.26 22:00:03, weekday 0 (Mon). See below. When the panel writes this record, byte 1 is `02` (normal) or `01` (set the clock). |
-| 10 | `0e 55 55 55 55 55 55 55 55 55 …` | unknown (mask `0e`, then 9 × `55`) |
+| 10 | `0e 55 55 55 55 55 55 55 55 55 …` | **time program (Zeitautomatik), last written chunk**: chunk `0e` = Sunday 12:00–24:00, 2 bits per quarter hour. See "Time program (Zeitautomatik) = record 10". |
 | 20 | `01 01 00 04 7f 00 00 01 00 c0 a8 00 01 01 …` | copy of fan-slave page p00 (byte 1 = mode, byte 8 = last stage, byte 3 = filter days, byte 4 bit 0 = filter reset command, bytes 10–11 = filter runtime counter) |
 | 30 | `26 37 4a 08 00 0e 00 0e 00 2d 2d 5a 02 64 01 00` | copy of p10: **stages 38/55/74 %, disbalance 8/14/14 %, 45/45 min** |
 | 40 | `d2 00 82 00 05 06 00 a4 5d 12 64 28 c8 00 00 11` | copy of p20: **bypass 21.0/13.0 °C, hysteresis 0.5 K, motor end positions 164/93** |
@@ -255,6 +255,7 @@ Writable records (panel numbering, request page = record):
 | Record | Content | Fields found |
 |---|---|---|
 | 00 | time + mode | byte 1 `02` normal / `01` set clock; 2–4 s/min/h; 5 weekday; 6–8 d/m/y; 9 mode |
+| 10 | time program (Zeitautomatik) | 1 chunk `01`–`0e` (day, half), 2–13 one byte per hour, 2 bits per quarter hour; 14 writes per Enter |
 | 20 | fan-slave p00 | 1 mode, 3 filter days, 4 bit 0 filter reset, 8 last stage, 10–11 filter counter |
 | 30 | fan-slave p10 | 1–3 supply stages (38/55/74 %), … |
 | 40 | fan-slave p20 | 1–2 / 3–4 bypass thresholds, 5 hysteresis, 6 bit 0x04 bypass enabled, 7 setup screen open (`15` fan setup, `01` end-position setup), 8–9 end positions |
@@ -447,7 +448,7 @@ Record a0 = `00 32 00 dc 00 05 00 …` (byte 1 `02` → `00`, EWT-Klappe not pre
 
 **Mode 1 as record 00 + record 20 (GUI "Set mode"):** request `b7` → grant `07:03 60 10` → record 00 (mode `01 01`) at 118.72 s; next poll request `c7` → grant `07:03 80 10` → record 20 (bytes 1 and 8 = `01`) at 118.92 s. Panel record 20 `1:02>01 8:02>01` at 118.99 s, clock mode 1 at 119.13 s, fan slave p00 bytes 1 and 8 at 122.37 s (its next p00 slot). Display and fans switched at once (user check). This is the complete mode write for a writer at `07`.
 
-**Unsolicited data (no request, no grant):** at 188.11 s `07` answered a poll with `01 11 04 40 <record 40 unchanged>` instead of the poll reply. The master **ignored it**: no forwarding to the panel, no fault, the next poll to `07` came in the normal cycle (188.26 s). So the master takes data only after its own grant; a write needs a poll slot. (Not tested: an unsolicited frame in the standby gap; very likely ignored for the same reason.)
+**Unsolicited data (no request, no grant):** at 188.11 s `07` answered a poll with `01 11 04 40 <record 40 unchanged>` instead of the poll reply. The master **ignored it**: no forwarding to the panel, no fault, the next poll to `07` came in the normal cycle (188.26 s). So the master takes data only after its own grant; a write needs a poll slot. (The standby gap gave the same result for the master, see below.)
 
 `00` is the broadcast address, but only for the clock frame: all 79 961 frames to `00` in all captures are type 00.
 
@@ -455,7 +456,19 @@ Record a0 = `00 32 00 dc 00 05 00 …` (byte 1 `02` → `00`, EWT-Klappe not pre
 
 **Standby written by `07`:** record 00 mode `08 01` (record 00 only) → clock mode 8 at once, run 0 about 6 s later. From run 0 on the master polls **only `02`** (1/s) plus the clock (1/s); `04`, `05` and `07` are not polled at all (none in 70 s). Fault `00`: in standby the master does not miss `07`.
 
-**Unsolicited writes in the standby gap** (about 960 ms idle after each clock frame): record 00 with mode 1, mode 0 (on) and mode 8 to the master `01`, and record 00 as "master" to the panel `02` (`02 11 04 00 …`). **All ignored**: no mode change, no write-back by the panel, no fault.
+**Unsolicited writes in the standby gap** (about 960 ms idle after each clock frame): record 00 with mode 1, mode 0 (on) and mode 8 to the master `01`, and record 00 as "master" to the panel `02` (`02 11 04 00 …`). No mode change, no write-back by the panel, no fault.
+
+- **The master ignored** all 7 frames sent to it.
+- **The panel accepted its page** (correction 19.12.2026, from the raw log of `-181427`): our page with mode `01 01` went out after the clock frame at 34.038 s (log time), and at 34.070 s the panel answered `01 00 0f f0`, its page ack. It is the only ack without a master page in any standby stretch of the `.log` captures (about 2950 clock frames). The panel then kept replying `02 10` (nothing to write).
+
+**When the panel writes record 00 by itself (analysis 19.12.2026):**
+
+- While running, 1–3 s after the clock broadcast shows a mode the panel did not set (e.g. `gui_20261217-124031` 161.57 → 163.98 s). Not always. Never seen with run 0, mode 0 or mode 8.
+- Once after a page 00 with byte 1 = `01` (set clock): `gui_20261217-185909`, page at 507.10 s, returned byte for byte at 508.21 s. The clock broadcast changed only after the panel's write. In `gui_20261219-153706` (90.50 s) a page with byte 1 = `01` and a new mode got no prompt write.
+
+**Can a faked page wake the unit? No (`gui_20261221-111910`, 21.12.2026).** The master only starts on a write from `02` in its own poll slot, and the record must be "on" (`00 00` in bytes 9–10). GUI "Probe the panel" (standby only) sends page 00 with `00 00` to `02`, then fake polls `02 00 01 fd` in the idle gaps, and on a request (`82 10`) a fake grant, to read what the panel would write. The master's own poll can catch the request first; then the write is real and may start the unit.
+
+Result: standby by a one-byte write from `07` (mode 8, run 0 at 63.4 s), then 5 probes (104.8–231.9 s): 4 with byte 1 = `02`, 1 with `01`, each with the bus time and `00 00`. Every page was acked within 33 ms. All 210 fake polls and all 278 real polls got `02 10`: no write request, no fault, clock mode 8 run 0 throughout, only `02` polled. **In standby the panel takes the page but does not write it back.** It only writes on its own when the unit is running (see above) or after a press. Not tried: faked clock frames with run 1 (the panel would most likely write a stage, `01 01`, which from standby gave mode 1, run 0 with the fans off).
 
 **Power-on (mains) while in standby, EWT-Klappe ticked, `07` not answering:**
 
@@ -576,6 +589,100 @@ Both `03` joins answered the scan with the panel-style reply `03 10` and got no 
 
 - **No regular poll slot**, as with `03 10`.
 - But the **type byte changes what the master sends**: as a panel (`03 10`) `03` got the full 16-page dump; as an accessory (`03 01 00`) only record a0, exactly what `07` got with the same reply type earlier tonight. So byte 2 of the scan reply really is a device type, and the master treats a type-01 device at `03` like the accessory at `07`.
+
+## Time program (Zeitautomatik) = record 10 (`gui_calendar_edit_20261221b`, 21.12.2026)
+
+The manual (pages 15–20) describes it like this: Einstellungen/Zeitautomatik sets a fan level LS0–LS3 for every quarter hour of every weekday. The Kalender button picks one day or the group Mo–Fr / Sa–So, and nothing is stored until Enter. The capture was a dry run (GUI listen-only; HA answered `07`). The user worked at the panel on Monday 21.12.2026, bus clock 08:43–08:51.
+
+**Every Enter writes the whole week as 14 record-10 writes.** Each one is a normal panel write: poll reply `8a 10`, grant `02 02 03 10 10`, data page 10 to `01`. The writes are about 220 ms apart, about 3 s for the whole week. After them the panel always writes record 30 (`9a 10`) unchanged.
+
+| Byte | Content |
+|---|---|
+| 1 | chunk number `01`–`0e`: chunk 2n−1 = day n 00:00–12:00, chunk 2n = day n 12:00–24:00; day 1 = Monday (weekday `00` in record 00) |
+| 2–13 | 12 hours, one byte per hour, starting at 00:00 or 12:00 |
+| 14–16 | `00` |
+
+Each hour byte holds **four quarter hours of 2 bits each. The first quarter hour is in the lowest 2 bits** (bits 1–0 = :00, 3–2 = :15, 5–4 = :30, 7–6 = :45). The 2-bit value is the fan level 0–3, so `55` = level 1 for the whole hour, `aa` = level 2, `00` = level 0 (off).
+
+| Time | Panel action (user) | Chunk `01` (Monday morning), bytes for 08 / 09 / 10 h |
+|---|---|---|
+| 117 s, 126 s | opened the time program / Enter without change | `55 55 55` |
+| 164 s | Monday 9–10 → level 2 | `55 aa 56`: 09:00–09:45 **and 10:00** level 2. The panel's "to 10" includes the 10:00 quarter. |
+| 188 s | back to level 1 | `55 55 55` |
+| 215 s | Monday 8:45–9:45 → level 2 | `95 55 55`: **only 08:45** level 2; the 09:xx quarters stayed 1 |
+
+In every write, only the edited chunk changed. The 13 other chunks were rewritten unchanged.
+
+The program as stored on this unit:
+
+| Days | Chunks | Stored levels |
+|---|---|---|
+| Mo–Fr | `01`–`0a` | odd `00 00 00 55 55 55 55 55 55 55 55 55`, even `55 55 55 55 55 55 55 55 55 00 00 00`: level 0 at 00:00–03:00, level 1 at 03:00–21:00, level 0 at 21:00–24:00 |
+| Sa, Su | `0b`–`0e` | the same, but the first byte of the morning is `54`: level 1 starts at 03:15 |
+
+The user confirmed 03:00–21:00 level 1 on the panel display (21.12.2026), so byte 2 = 00:00 / 12:00.
+
+**The dump's record 10 is the last chunk only.** The mystery record `0e 55 55 55 55 55 55 55 55 55 00 …` is chunk `0e` (Sunday 12:00–24:00).
+
+A scan of every capture (all `.log` and `.bin` files, 21.12.2026) looked for record-10 chunks in pages from the master. Chunks `01`–`0d` appear only in the panel's writes to `01`. The master's dumps carry `0e` only, every time:
+
+- to the panel `02` at standby → on and at power-on (`novus_capture_restart`, `off_and_on`, `switch-off`, `gui_20261216-181427` …);
+- to the joiners `07` (all 16 repeats of the tick dump, `ack07*`), `06` (`ack06`), `03`, `05` (frost dump in `tick_ewt`) and `12` (`join12_13`).
+
+So the master does not hand the week back. The panel keeps its own copy and sends it whole on every Enter. A device at `07` gets the week only by listening to these panel writes, or by being the one that writes it. Something still has to store all 14 chunks, because auto mode follows the whole program (next part).
+
+**Auto mode (mode 6), 08:47:08–08:47:48:**
+
+- The panel wrote record 00 twice: mode 1 at 232.9 s, then mode 6 at 237.8 s. The master sent fan-slave p00 bytes 1 and 8 = `06`, and the clock frame showed mode 6, run 1. Back to mode 1 at 277.6 s.
+- The user saw the fans go up. The 08:45 quarter was level 2 at that time.
+- **No frame carried the level:** fan-slave p10 (stage percentages) did not change. The master sent `04` only pages p00–p50. The fan slave's poll reply stayed `04 06 1d`, and the clock frame had only the mode. The schedule chunks were never sent to `04`.
+- So the master or the fan slave must evaluate the program by a route not visible on the bus. Alternatively, mode 6 alone runs faster. One 40 s run cannot tell these apart.
+
+**Auto mode follows the stored program, with no level on the bus (`auto_mode_enable_20261221-084240`, 21.12.2026, listen-only).** Program at the start: 08:45 level 2, 09:00 level 1.
+
+| Time | Bus | Fans (user) |
+|---|---|---|
+| 29.5–31.7 s (08:57:06) | mode 6: first a record-00 write from `07`, then the panel's own record 00; fan-slave p00 bytes 8 and 1 → `06`; clock mode 6 | level 2 (08:45 slot) |
+| 202.9 s (09:00:00) | **only the clock tick** (`… 00 00 09 …`); no page change, fan reply still `04 06 1d` | **down** to level 1 |
+| 307.9–311.1 s | panel writes the 14 chunks; chunk `01` hour 9 `55` → `57` (09:00 := level 3); then record 30 unchanged | **up at once** |
+
+- Hour byte `57` = `01 01 01 11`, with 09:00 = 3 in the lowest bits. This confirms the bit order.
+- A frame-type count over the capture finds nothing in either window that does not also occur outside it, apart from the 14 chunk writes (`01:04` page 10). Every fan-slave page (p00–p50) and the fan reply `04 06 1d` stayed the same.
+- So **in mode 6 the level comes from the stored record-10 program plus the clock**, and it is applied by a route not visible on the bus. Either the master drives the fans in a way we cannot see, or the fan slave listens to the chunk writes and the clock itself. A save takes effect at once, with no new mode write.
+- For Home Assistant:
+  - The current auto level = the program's 2-bit value for the bus clock's weekday and quarter hour.
+  - The program is only on the bus when the panel writes it. The dumps carry only chunk `0e`, so HA has to keep its own copy of the panel writes, or write the week itself.
+  - Writing the 14 chunks would change the level at once in auto mode. This is still untested from `07`.
+
+**Writing the program from `07`: accepted, but not applied (`auto_mode_config_20261221-084240`, 21.12.2026).** HA was read-only, and the GUI answered as `07` with Send on. The unit was in auto mode throughout, except 09:32:47–09:37:30 (mode 2 set from the GUI).
+
+| Bus clock | Write from `07` (request `bf 01 00`, grant `07 02 03 70 10`, data page 10 to `01`) | Fans (user) |
+|---|---|---|
+| 09:18:20 | chunk `01` only: Monday 09:00–11:45 := level 2 (`… 55 aa aa aa`) | no change, not at the 09:30 boundary either |
+| 09:38:03 | chunk `0e` unchanged (as a "commit") | stayed at level 1 |
+| 09:41:14–09:42:10 | all 14 chunks `01`–`0e` in the panel's order, Monday 09:00–11:45 := level 3 (`ff ff ff`), the rest as the panel's last copy; about 1.5–10 s apart (one GUI confirmation each) | no change, not at the 09:45 boundary either |
+| 10:03:36 | record 30 unchanged (`2e 37 4a 08 …`, request `cf 01 00`, grant `07 02 03 90 10`), as the panel's trailing write; 10:00 is level 3 in our program and level 1 in the panel's | no change |
+
+- Every write was granted and accepted. **The master forwarded each chunk to the panel `02` as page 10.** The panel display did not take it over: it still showed its own program.
+- Our data frames are **byte-identical** to the panel's (`01 11 04 10 <chunk> <checksum>`, same checksums). The only difference on the bus is the grant before them: `02 02 03 10 10` for the panel, `07 02 03 70 10` for us.
+- So the program that auto mode uses is taken **only from the panel's writes**, decided by the sender. The master may store or apply record 10 only from `02`. Alternatively, the panel itself holds the program it applies, and the master just relays.
+- The trailing record-30 write did not help either. Not tried: the panel's 220 ms spacing between chunks, and record 10 written as `02`. Writing as `02` would collide with the real panel, so don't try it.
+- **Conclusion for Home Assistant:** the time program cannot be set from `07` this way. HA can only read it, by keeping a copy of the panel's 14-chunk writes. The current auto level then follows from that copy and the bus clock. HA can still override the level by switching modes.
+**Standby → on with a non-default program: still only chunk `0e` (same capture, 21.12.2026, 11:09–11:12).** This was the first time the stored week differed from the default: the panel's program had Monday 08:45 = 2 and 09:00 = 3, plus our unused `07` writes.
+
+- **Standby:** set from `07` at 11:09:40. Switching on from `07` failed: the master does not poll `07` in standby, so the write had no slot.
+- **On:** the user switched on at the panel. The panel wrote record 00 with mode `00` (on). Then the bus was silent for 3 s, and the master ran a scan (polls to 03, 06, 12–17), as after a mains reset.
+- **Dump to `02`:** records 00–f0 once. **Record 10 = `0e 55 55 55 55 55 55 55 55 55 00 …` only**, with no chunks `01`–`0d`. Then the 16-page dump to `07` repeated, with the same record 10.
+- **Mode afterwards:** record 00 in the dump carried mode `06`, and the unit came back in auto mode (mode 6, run 1) by itself.
+- So the hypothesis that the master sends chunks that differ from the default is **wrong**. The master never sends the week to the panel. A replacement panel cannot get the program over the bus. It probably starts from its own copy or factory default, and its first Enter in Zeitautomatik overwrites whatever is applied.
+
+- After these tests, the master's record 10 may hold our program, which is not in effect. The panel's next Enter in Zeitautomatik rewrites all 14 chunks with the panel's own program.
+
+**Next tests:**
+
+- Edit a group (Mo–Fr): does it change five day pairs in one 14-chunk write?
+- Write the week from `07`: request flag and grant as for the other records, page 10 in `07`'s numbering. Untested.
+- Check the factory default (Setup) against the manual's Tab. 5/6.
 
 ## Comparison with the LED unit from issue #10
 
@@ -909,4 +1016,5 @@ Page-60 candidate, with checksums verified against known frames:
   - panel records 90 and a0, which may be the own blocks of the `06`-type and `03`/`07`-type devices;
   - p30 byte 3 and the frost SICHER value and mode;
   - p40.
-- Screenshots of the remaining Setup screens (Filter, Defroster, Zeitprogramm, Stoßlüftung/Abwesend, Service) would help.
+- Time program: format found 21.12.2026 (record 10, see there); auto mode follows it with no level on the bus. Still open: which device applies it.
+- Screenshots of the remaining Setup screens (Filter, Defroster, Stoßlüftung/Abwesend, Service) would help.

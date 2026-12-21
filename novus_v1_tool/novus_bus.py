@@ -306,6 +306,90 @@ class PageTracker:
         return self.record_of(dest, page) == RECORD_COUNTERS or (dest == 0x02 and page == 0xF0)
 
 
+class PanelProbe:
+    """Standby test: send page 00 to the panel 02 as if from the master, then look whether the panel
+    wants to write it back. Everything happens in the idle gap after a real clock frame (about 960 ms).
+
+    The first gap carries the page (the panel acks it: 01 00 0f f0, seen 16.12.2026). Then fake polls
+    02 00 01 fd ask the panel whether it has a write pending. If it has (0x80 flag), a fake grant fetches
+    the data, so it can be read without a grant from the master, which ignored ungranted data so far.
+    The master's own poll, once a second, can still catch the request first: then the write is real."""
+
+    GAPS = 6  # the panel's own write-backs came 1-3 s after a change
+    FIRST_POLL, POLL_EVERY, LAST_SEND = 100.0, 100.0, 800.0  # ms after the clock frame; next real poll at ~960
+
+    def __init__(self, data: bytes, event) -> None:
+        self.page = build(0x02, 0x04, b"\x00" + data)
+        self.event = event
+        self.active, self.result = True, "waiting for a standby clock frame"
+        self.page_sent = self.acked = False
+        self.gaps = self.polls = self.replies = 0
+        self.clock_t: float | None = None  # start of the current gap, None = closed
+        self.last_clock: float | None = None
+        self.next_poll = 0.0
+        self.waiting: str | None = None  # "ack", "poll" or "data": the answer to our last frame
+        self.grant: bytes | None = None
+        self.real_request = False
+        event(f"PANEL PROBE queued: page 00 to 02 as master: {self.page.hex(' ')}")
+
+    def finish(self, result: str) -> None:
+        self.active, self.clock_t, self.result = False, None, result
+        self.event(f"PANEL PROBE ended: {result} (page acked: {'yes' if self.acked else 'no'}, "
+                   f"fake polls answered {self.replies}/{self.polls})")
+
+    def on_frame(self, frame: bytes, now: float) -> None:
+        """Every frame received from the bus (our own frames are not echoed by the converter)."""
+        dest, _, kind = frame[:3]
+        payload = frame[3:-1]
+        if dest == 0x00 and kind == 0x00:
+            self.waiting = None
+            if (payload[8], payload[9]) != (8, 0):
+                self.finish(f"clock shows mode {payload[8]} run {payload[9]}, not standby")
+            elif self.gaps >= self.GAPS:
+                self.finish("no write request from the panel")
+            else:
+                # a frame delayed on the network must not shift the gap towards the next real poll
+                self.clock_t = now if self.last_clock is None else min(now, self.last_clock + 1010)
+                self.last_clock = now
+                self.gaps += 1
+                self.next_poll = self.clock_t + self.FIRST_POLL
+        elif dest != 0x01:  # the real master is talking: hands off until the next clock frame
+            self.clock_t = self.waiting = None
+            if kind == 0x03 and dest == 0x02:
+                self.real_request = True
+        elif kind == 0x0F and self.waiting == "ack":
+            self.waiting, self.acked = None, True
+            self.event("PANEL PROBE: the panel acked the page")
+        elif kind == 0x02 and self.waiting == "poll" and payload[0] & 0x07 == 0x02:
+            self.waiting = None
+            self.replies += 1
+            if payload[0] & 0x80:
+                self.grant = build(0x02, 0x03, bytes(((payload[0] & 0x78) << 1, 0x10)))
+        elif kind == 0x04 and (self.waiting == "data" or self.real_request):
+            on = payload[0] == 0x00 and payload[9:11] == b"\x00\x00"
+            who = "REAL write, the master granted it" if self.real_request else "fetched with a fake grant"
+            self.finish(f"panel wrote {payload.hex(' ')} ({who}; {'this is' if on else 'NOT'} the 'on' record)")
+
+    def due(self, now: float) -> bytes | None:
+        """The frame to send now, if any. Call this every few ms."""
+        if not self.active or self.clock_t is None or now - self.clock_t > self.LAST_SEND:
+            return None
+        if not self.page_sent:
+            self.page_sent, self.waiting = True, "ack"
+            self.event(f"PANEL PROBE: page sent: {self.page.hex(' ')}")
+            return self.page
+        if self.grant:
+            frame, self.grant, self.waiting = self.grant, None, "data"
+            self.next_poll = now + self.POLL_EVERY
+            self.event(f"PANEL PROBE: the panel wants to write, fake grant: {frame.hex(' ')}")
+            return frame
+        if now >= self.next_poll:
+            self.next_poll, self.waiting = now + self.POLL_EVERY, "poll"
+            self.polls += 1
+            return build(0x02, 0x01)
+        return None
+
+
 class Session:
     """The bus logic, shared by live mode and --replay."""
 
@@ -340,6 +424,7 @@ class Session:
         self.event = event
         self.pages_out = pages_out
         self.frames = Frames()
+        self.probe: PanelProbe | None = None  # standby test towards the panel, see start_probe()
         self.stats: Counter = Counter()
         self.pages_by: Counter = Counter()
         self.reaction_ms: list[float] = []
@@ -391,6 +476,16 @@ class Session:
         self.event(f"UNSOLICITED queued ({'next poll to us' if mode == 'poll' else 'after the next clock frame'}): "
                    f"{self.unsolicited['frame'].hex(' ')}")
 
+    def start_probe(self, set_clock: bool) -> None:
+        """Queue a PanelProbe with the panel's own "on" record (bus time, mode 00 00); set_clock: byte 1 = 01
+        instead of 02, the form the panel returned byte for byte on 17.12.2026 (while running)."""
+        if self.clock_payload is None or tuple(self.clock_payload[8:10]) != (8, 0):
+            raise ValueError("only in standby (clock mode 8, run 0)")
+        if self.probe and self.probe.active:
+            raise ValueError("a panel probe is still running")
+        data = mode_record(self.clock_payload, 0)
+        self.probe = PanelProbe((b"\x01" if set_clock else b"\x02") + data[1:], self.event)
+
     def pause(self, seconds: float, now: float) -> None:
         """Test the master's tolerance: answer nothing for `seconds`, as if the host were restarting."""
         self.pause_until, self.pause_missed = now + seconds * 1000, 0
@@ -403,6 +498,8 @@ class Session:
 
     def tick(self, now: float, print_status: bool) -> None:
         """Once per second: status line, write timeouts and the error-093 watchdog."""
+        if self.probe and self.probe.active and self.last_rx is not None and now - self.last_rx > 3000:
+            self.probe.finish("bus silent")
         job = self.write_job
         if job and job["state"] in ("pending", "requested") and now - job["t"] > 3000:
             self.event(f"WRITE FAILED: no {'poll' if job['state'] == 'pending' else 'grant'} within 3 s")
@@ -458,6 +555,8 @@ class Session:
             self.stats[f"{dest:02x}:{kind:02x}"] += 1
             if self.frame_hook:
                 self.frame_hook(frame, now)
+            if self.probe and self.probe.active:
+                self.probe.on_frame(frame, now)
             if dest == 0x03 and self.t03_reply is not None and dest not in self.mine:
                 reply = self.frame_03(frame, now)
                 if reply:

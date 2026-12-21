@@ -18,7 +18,8 @@ What it does:
   - one write at a time from that address: request page in its own numbering (07 = record + 60,
     06 = record + 70) in the poll reply, on the grant send the 16 bytes to the master 01 as page = record.
 
-Experiments that failed on the unit (unsolicited data, EWT tick from the power-on scan, the 03
+Experiments that failed on the unit (unsolicited data, the standby panel probe (21.12.2026: the panel
+acks a faked page 00 with "on" but never writes it back), EWT tick from the power-on scan, the 03
 type test) are hidden; show them with NOVUS_GUI_DEBUG=1 or --debug.
 
 Nothing is sent unless "Send" is switched on. Writes additionally need a confirmation.
@@ -189,6 +190,13 @@ class Engine:
                         self.session.tick(last_tick, False)
                         self._rates()
                         rawlog.flush()
+                    probe = self.session.probe
+                    probing = bool(probe and probe.active)
+                    if probing and not self.send:
+                        probe.finish("Send switched off")
+                    elif probing and (frame := probe.due(self.now_ms())):
+                        sock.sendall(frame)
+                    sock.settimeout(0.005 if probing else 0.2)
                     try:
                         data = sock.recv(4096)
                     except socket.timeout:
@@ -370,6 +378,48 @@ def main_page() -> None:
                  "Answering the scan joins 07 even without a grant: keep the tool running (it acks 07's pages) "
                  "until the next mains reset. Needs Send on; can be combined with the power-on mode.").classes("text-xs"))
         acc_text(lambda a, _: ("Written from 06 so far: 2 (19.12.2026). " if a == "06" else "") + "Written from 07 and confirmed: 1-6 and 8; 0 = on (only from standby/off). Record 00 alone: display at once, fans after the panel re-writes it (~100 s).").classes("text-xs")
+
+    with dbg(ui.card().classes("w-full")):
+        ui.label("Standby test: can a fake master page make the panel switch the unit on?").classes("font-bold")
+        with ui.row().classes("items-end"):
+            probe_flag = ui.select({False: "02 (normal, as in the panel's own 'on')", True: "01 (set clock)"},
+                                   value=False, label="Byte 1 of record 00").classes("w-80")
+            ui.button("Probe the panel ...", on_click=lambda: confirm_probe()).props("color=red")
+        ui.label("Standby only. Sends page 00 with 'on' (00 00) to the panel 02 as if from the master, then polls "
+                 "the panel in the idle gaps for about 6 s and reads what it wants to write back. Tested 21.12.2026: "
+                 "the panel acks the page but never asks to write (5 probes, 210 fake polls).").classes("text-xs")
+        probe_state = ui.label().classes("font-mono")
+
+    def confirm_probe() -> None:
+        s = engine.session
+        if not (engine.connected and s and engine.send):
+            ui.notify("Connect and switch Send on first", type="negative")
+            return
+        if s.clock_payload is None or tuple(s.clock_payload[8:10]) != (8, 0):
+            ui.notify("Only in standby (clock mode 8, run 0)", type="negative")
+            return
+        set_clock = probe_flag.value
+
+        def go() -> None:
+            dlg.close()
+            try:
+                s.start_probe(set_clock)
+            except ValueError as err:
+                ui.notify(str(err), type="negative")
+
+        with dialogs, ui.dialog() as dlg, ui.card():
+            ui.label("Send frames in the master's name to the panel 02").classes("font-bold")
+            ui.label(f"page 00: 02 11 04 00 {'01' if set_clock else '02'} <bus time> 00 00 ..; then up to 8 fake polls "
+                     "02 00 01 fd per second; a fake grant only if the panel asks to write").classes("font-mono text-sm")
+            ui.label("This can start the unit: if the panel asks to write, the master's own poll (1/s) may catch the "
+                     "request before ours does.").classes("text-red-700")
+            ui.label("If EWT-Klappe or Heizregister is ticked, this tool (or the keep-alive / Home Assistant for 07) "
+                     "must be answering it, because the master polls it after a start. If the unit ends up in a stage "
+                     "with run 0 and the fans off: mains off for 30 s.")
+            with ui.row():
+                ui.button("Start probe", on_click=go).props("color=red")
+                ui.button("Cancel", on_click=dlg.close)
+        dlg.open()
 
     with dbg(ui.card().classes("w-full")):
         ui.label("03 type test: does another type byte give 03 a regular poll slot?").classes("font-bold")
@@ -707,6 +757,8 @@ def main_page() -> None:
                            f"fault {fault_text(fault)}   send {'ON' if engine.send else 'off'}")
             rates.text = "polls/s: " + "  ".join(f"{a}={n}" for a, n in sorted(engine.rates.items()))
             job = s.write_job
+            probe_state.text = ("probe: none" if not s.probe else
+                                f"probe: {'running, gap ' + str(s.probe.gaps) if s.probe.active else s.probe.result}")
             if t03_sw.value and s.t03_reply is None:
                 t03_sw.value = False  # new session
             if tick_sw.value and not s.power_on_tick:
