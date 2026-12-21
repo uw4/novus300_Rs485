@@ -67,7 +67,7 @@ The GUI can take the place of the original TFT panel: Accessory **"02 panel (ori
 
 Replays of five recordings (one of 8 h) give the same answers as the original panel; the only differences are our write-backs, about 1 s earlier than the panel's. Not supported: the time program (record 10), the panel's menus for other settings (use "Write one record").
 
-**Result 21.12.2026** (EWT-Klappe unticked, panel unplugged; `captures/gui_20261221-160746.*`, `captures/panel_only02_20261221.*`):
+**Result 21.12.2026** (EWT-Klappe unticked, panel unplugged; `captures/gui_as_panel_20261221.*`, `captures/panel_only02_20261221.*`):
 
 - **Nobody at `02`:** at mains-on the master polls `02` three times (~20 ms apart), scans, then the bus goes silent indefinitely. It never tries `02` again: whatever replaces the panel must be connected, Send on and not "silent", before the mains comes on.
 - **GUI as `02`:** answering the 3rd of those polls is enough. The master sent all 16 pages, started at level 1 by itself after ~15 s, and granted every write (levels 2/3/1, standby, on) within ~30 ms; the clock frame followed ~0.4 s later.

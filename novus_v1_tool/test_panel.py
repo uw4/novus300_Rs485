@@ -209,7 +209,7 @@ class FansWatchdogTest(unittest.TestCase):
     a mains cycle with 02 answering brought it back."""
 
     def test_pause_15s_recording(self):
-        path = os.path.join(CAPTURES, "gui_20261221-160746.log")
+        path = os.path.join(CAPTURES, "gui_as_panel_20261221.log")
         if not os.path.exists(path):
             self.skipTest("recording not here")
         events, flips = [], []
