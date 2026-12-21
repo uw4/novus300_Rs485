@@ -13,6 +13,7 @@ What is known about the bus is in [docs/novus_panel_settings_reference.md](docs/
 | `novus_keepalive.py` | keep-alive for `07`: runs next to the GUI / Home Assistant on its own converter connection and answers `07` only while nobody else does (takes over after 2 missed polls; while active it stays silent on one poll every 5 s to find out whether the real client is back). `--replay` for recordings |
 | `test_keepalive.py` | its tests against a simulated master (`.venv/bin/python -m unittest test_keepalive`) |
 | `test_accessory.py` | tests for the accessory addresses `07` and `06`, with replay of the local recordings |
+| `test_buslink.py` | reconnect tests against a fake converter, including the keep-alive process itself |
 | `test_panel.py` | tests for the panel role `02` against a simulated master, and replays that compare our answers with the original panel's |
 | `novus_realcom.py` | REAL_COM decoder (copy of `custom_components/novus300bus/realcom.py`, keep both equal) |
 | `novus_timing.py`, `novus_probe.py`, `novus_realcom_probe.py` | earlier timing, protocol and converter probes |
@@ -48,6 +49,12 @@ sh ~/novus_v1_tool/deploy/install_keepalive.sh --send   # then for real
 ```
 
 Only one keep-alive may run: stop the one on the Mac first.
+
+After an update of `novus_keepalive.py` or `novus_bus.py`, copy both again and restart the service (`sudo systemctl restart novus-keepalive`).
+
+### Reconnect after a converter restart
+
+The converter can restart with the unit's mains (21.12.2026). Open connections then stay dead without any notice, and a keep-alive on such a connection never answers `07` again: after the power cut the unit hung in start-up until the keep-alive was restarted by hand. The keep-alive, the GUI and `novus_bus.py` therefore reconnect when no byte arrived for 5 s (keep-alive: `--silence`, 0 = never). While the unit is powered the bus is never quiet that long; while the mains is off they keep reconnecting quietly (logged every 10th time).
 
 ## Test drive as the panel (`02`) – not yet run on the unit
 

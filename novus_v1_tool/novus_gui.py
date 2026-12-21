@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import collections
 import os
-import socket
 import sys
 import threading
 import time
@@ -52,7 +51,7 @@ def dbg(el):
     return el
 
 
-from novus_bus import (ACCESSORIES, MODES, RECORD, Session, build, fault_text, mask_addresses, mode_fan_record, mode_record,
+from novus_bus import (ACCESSORIES, MODES, RECORD, BusLink, Session, build, fault_text, mask_addresses, mode_fan_record, mode_record,
                        out_path, own_page, request_flag, untick_record)
 
 PANEL = 0x02  # panel role: this tool answers as the TFT panel (original unplugged)
@@ -180,9 +179,8 @@ class Engine:
             self.event(f"cannot open log files: {e}")
             return
         try:
-            with socket.create_connection((host, port), timeout=5) as sock, rawlog, pages:
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                sock.settimeout(0.2)
+            with rawlog, pages:
+                link = BusLink(host, port, self.event)  # reconnects after 5 s without data (converter restart)
                 addrs = [accessory] if accessory else []
                 self._last_stats, self.rates, self.acc_busy = {}, {}, False
                 panel = accessory == PANEL
@@ -191,7 +189,7 @@ class Engine:
                                        resume=bool(accessory) and self.resume, panel=panel)
                 self.session.frame_hook = self.on_frame
                 self.connected = True
-                self.event(f"connected to {host}:{port}, accessory "
+                self.event(f"{host}:{port}, accessory "
                            f"{'02 = PANEL ROLE' if panel else f'{accessory:02x}, reply ' + poll_reply.hex(' ') if accessory and poll_reply else 'off'}"
                            f"{', RESUME (answering polls at once)' if accessory and self.resume else ''}, "
                            f"logging to {out}.*")
@@ -208,23 +206,19 @@ class Engine:
                     if probing and not self.send:
                         probe.finish("Send switched off")
                     elif probing and (frame := probe.due(self.now_ms())):
-                        sock.sendall(frame)
-                    sock.settimeout(0.005 if probing else 0.2)
-                    try:
-                        data = sock.recv(4096)
-                    except socket.timeout:
+                        link.sendall(frame)
+                    data = link.recv(0.005 if probing else 0.2)
+                    if data is None:
                         continue
                     t_rx = self.now_ms()
-                    if not data:
-                        self.event("connection closed by the converter")
-                        break
                     rawlog.write(RECORD.pack(t_rx / 1000, len(data)) + data)
                     for reply, label in self.session.feed(data, t_rx, self.now_ms()):
                         if self.send:
-                            sock.sendall(reply)
+                            link.sendall(reply)
                         if label:
                             self.event(("" if self.send else "would send: ") + label)
                     pages.flush()
+                link.close()
         except OSError as e:
             self.event(f"connection error: {e}")
         finally:

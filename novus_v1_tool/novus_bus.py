@@ -938,6 +938,103 @@ def parse_addrs(ap: argparse.ArgumentParser, text: str) -> list[int]:
     return addrs
 
 
+RECONNECT_SILENCE_S = 5.0  # no byte for this long: reconnect (the bus is never quiet this long while powered)
+
+
+class BusLink:
+    """TCP connection to the converter that reconnects by itself.
+
+    A converter restart (it lost power with the unit on 21.12.2026) leaves open connections dead without
+    any notice: no error, no close, just no data. While the unit is powered the bus is never quiet for
+    more than about 1 s (standby: poll 02 + clock once a second; start-up wait: poll 07 once a second).
+    So after `silence_s` seconds without a byte the connection is closed and opened again. If the bus
+    really is silent (mains off), the new connection is silent too and the cycle repeats harmlessly."""
+
+    def __init__(self, host: str, port: int, event, silence_s: float = RECONNECT_SILENCE_S,
+                 retry_s: float = 2.0) -> None:
+        self.host, self.port, self.event = host, port, event
+        self.silence_s, self.retry_s = silence_s, retry_s
+        self.sock: socket.socket | None = None
+        self.next_try = 0.0
+        self.last_rx = 0.0
+        self.connects = 0
+        self.quiet = 0  # reconnects in a row without data (mains off): logged sparingly
+
+    def _log(self, text: str) -> None:
+        if self.quiet <= 1 or self.quiet % 10 == 0:
+            self.event(text + (f" ({self.quiet} times in a row without data)" if self.quiet > 1 else ""))
+
+    def _connect(self) -> None:
+        now = time.monotonic()
+        if now < self.next_try:
+            return
+        try:
+            sock = socket.create_connection((self.host, self.port), timeout=5)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError as e:
+            self.next_try = now + self.retry_s
+            self._log(f"connection error: {e}; retrying")
+            return
+        self.sock, self.last_rx = sock, time.monotonic()
+        self.connects += 1
+        if self.connects > 1:
+            self._log(f"reconnected to {self.host}:{self.port}")
+
+    def drop(self, why: str) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+            self._log(why)
+        self.next_try = time.monotonic() + (0 if self.quiet <= 1 else self.retry_s)  # the first time at once
+
+    def recv(self, timeout: float = 0.2) -> bytes | None:
+        """Bytes from the bus, or None if none arrived within `timeout` (connecting again if needed)."""
+        if self.sock is None:
+            self._connect()
+            if self.sock is None:
+                time.sleep(min(timeout, max(0.0, self.next_try - time.monotonic())))
+                return None
+        self.sock.settimeout(timeout)
+        try:
+            data = self.sock.recv(4096)
+        except socket.timeout:
+            if self.silence_s and time.monotonic() - self.last_rx > self.silence_s:
+                self.quiet += 1
+                self.drop(f"no data for {self.silence_s:g} s - reconnecting (converter restarted, or mains off)")
+            return None
+        except OSError as e:
+            self.quiet += 1
+            self.drop(f"connection error: {e} - reconnecting")
+            return None
+        if not data:
+            self.quiet += 1
+            self.drop("connection closed by the converter - reconnecting")
+            return None
+        if self.quiet:
+            self.event(f"bus data again after {self.quiet} reconnect(s)")
+        self.quiet, self.last_rx = 0, time.monotonic()
+        return data
+
+    def sendall(self, data: bytes) -> bool:
+        """Send if connected; a failed send drops the connection (the next recv reconnects)."""
+        if self.sock is None:
+            return False
+        try:
+            self.sock.sendall(data)
+            return True
+        except OSError as e:
+            self.drop(f"send failed: {e} - reconnecting")
+            return False
+
+    def close(self) -> None:
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+
 CAPTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "captures")
 
 
@@ -999,9 +1096,7 @@ def live(args, addrs: list[int]) -> None:
 
     args.out = out_path(args.out)
     rawlog, ev, pages = open_outputs(args.out)
-    with socket.create_connection((args.host, args.port), timeout=5) as sock, rawlog, ev, pages:
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        sock.settimeout(0.2)
+    with rawlog, ev, pages:
 
         def event(text: str) -> None:
             line = f"{now_ms():10.1f} ms  {text}"
@@ -1009,12 +1104,13 @@ def live(args, addrs: list[int]) -> None:
             ev.write(line + "\n")
             ev.flush()
 
+        link = BusLink(args.host, args.port, event)
         session = Session(addrs, args.send, event, pages, args.ack_only, args.poll_reply_bytes, args.resume)
         mode_extra = ""
         if args.ack_only:
             mode_extra = (f", ACK-ONLY + poll reply {session.mine[addrs[0]].hex(' ')}" if args.poll_reply_bytes
                           else ", ACK-ONLY (page acks only, polls never answered)")
-        event(f"connected as {me}, mode {'SEND' if args.send else 'DRY RUN (nothing is sent)'}{mode_extra}; "
+        event(f"{args.host}:{args.port} as {me}, mode {'SEND' if args.send else 'DRY RUN (nothing is sent)'}{mode_extra}; "
               f"do standby -> on at the panel now")
         last_status = 0.0
         first = True
@@ -1023,14 +1119,10 @@ def live(args, addrs: list[int]) -> None:
                 last_status = now_ms()
                 session.tick(last_status, True)
                 rawlog.flush()
-            try:
-                data = sock.recv(4096)
-            except socket.timeout:
+            data = link.recv()
+            if data is None:
                 continue
             t_rx = now_ms()
-            if not data:
-                event("connection closed by the converter")
-                break
             rawlog.write(RECORD.pack(t_rx / 1000, len(data)) + data)
             if first:
                 first = False
@@ -1039,13 +1131,14 @@ def live(args, addrs: list[int]) -> None:
                     return
             for reply, label in session.feed(data, t_rx, now_ms()):
                 if args.send:
-                    sock.sendall(reply)
+                    link.sendall(reply)
                 session.reaction_ms.append(now_ms() - t_rx)
                 if label:
                     event(("" if args.send else "would send: ") + label
                           + f"  (host reaction {session.reaction_ms[-1]:.2f} ms)")
             pages.flush()
 
+        link.close()
         event(f"stopping; no more replies from {me}")
         session.summary()
         joined = [f"{a:02x}" for a in addrs if session.polls_of(a) > 3]

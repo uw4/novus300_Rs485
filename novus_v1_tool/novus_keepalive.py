@@ -41,11 +41,10 @@ from __future__ import annotations
 
 import argparse
 import signal
-import socket
 import sys
 import time
 
-from novus_bus import PAGE_ACK, RECORD, Frames, build, out_path, read_recording
+from novus_bus import PAGE_ACK, RECONNECT_SILENCE_S, RECORD, BusLink, Frames, build, out_path, read_recording
 
 ADDR = 0x07
 REPLY = build(0x01, 0x02, bytes((ADDR, 0x01, 0x00)))  # 01 03 02 07 01 00 f8, as the GUI answers
@@ -199,49 +198,43 @@ def live(args) -> None:
     event(f"keep-alive for 07 on {args.host}:{args.port}, {'SEND' if args.send else 'DRY RUN (nothing is sent)'}, "
           f"takes over after {args.misses} misses, probes every {args.probe:g} s while active; log {base}.txt")
     last_status = now_ms()
+    link = BusLink(args.host, args.port, event, silence_s=args.silence)
+    frames = Frames()
+    check_at, f0, p0 = now_ms() + 10_000, 0, 0
+    connects = 0
     while not stop:
-        try:
-            with socket.create_connection((args.host, args.port), timeout=5) as sock:
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                sock.settimeout(0.2)
-                frames = Frames()
+        if link.connects != connects:  # (re)connected: fresh framing, check the bus again after 10 s
+            connects, frames = link.connects, Frames()
+            check_at, f0, p0 = now_ms() + 10_000, ka.frames, ka.polls07
+            if connects == 1:
                 event("connected")
-                check_at, f0, p0 = now_ms() + 10_000, ka.frames, ka.polls07
-                while not stop:
-                    if check_at and now_ms() >= check_at:
-                        check_at = 0
-                        nf, np = ka.frames - f0, ka.polls07 - p0
-                        event(f"check after 10 s: {nf} frames received"
-                              + (" - NO BUS DATA (converter connection limit?)" if not nf else
-                                 f", {np} polls to 07" + ("" if np else
-                                                          " - 07 not polled (EWT-Klappe unticked or standby): "
-                                                          "nothing to keep alive")))
-                    if now_ms() - last_status >= args.status * 1000:
-                        last_status = now_ms()
-                        event(ka.status())
-                        if rawlog:
-                            rawlog.flush()
-                    try:
-                        data = sock.recv(4096)
-                    except socket.timeout:
-                        continue
-                    if not data:
-                        event("connection closed by the converter")
-                        break
-                    t = now_ms()
-                    if rawlog:
-                        rawlog.write(RECORD.pack(t / 1000, len(data)) + data)
-                    for f in frames.feed(data):
-                        reply = ka.frame(f, t)
-                        if reply is not None:
-                            if args.send:
-                                sock.sendall(reply)
-                            if ka.answered + ka.acked <= 3 or (ka.answered + ka.acked) % 1000 == 0:
-                                event(("sent " if args.send else "would send ") + reply.hex(" "))
-        except OSError as e:
-            event(f"connection error: {e}")
-        if not stop:
-            time.sleep(2)  # reconnect
+        if check_at and now_ms() >= check_at:
+            check_at = 0
+            nf, np = ka.frames - f0, ka.polls07 - p0
+            event(f"check after 10 s: {nf} frames received"
+                  + (" - NO BUS DATA (converter connection limit, or mains off?)" if not nf else
+                     f", {np} polls to 07" + ("" if np else
+                                              " - 07 not polled (EWT-Klappe unticked or standby): "
+                                              "nothing to keep alive")))
+        if now_ms() - last_status >= args.status * 1000:
+            last_status = now_ms()
+            event(ka.status())
+            if rawlog:
+                rawlog.flush()
+        data = link.recv()
+        if data is None:
+            continue
+        t = now_ms()
+        if rawlog:
+            rawlog.write(RECORD.pack(t / 1000, len(data)) + data)
+        for f in frames.feed(data):
+            reply = ka.frame(f, t)
+            if reply is not None:
+                if args.send:
+                    link.sendall(reply)
+                if ka.answered + ka.acked <= 3 or (ka.answered + ka.acked) % 1000 == 0:
+                    event(("sent " if args.send else "would send ") + reply.hex(" "))
+    link.close()
     event("stopping: " + ka.status())
 
 
@@ -253,6 +246,9 @@ def main() -> None:
     ap.add_argument("--misses", type=int, default=2, help="consecutive misses before taking over (1-8, default 2)")
     ap.add_argument("--probe", type=float, default=5,
                     help="while active, stay silent on one poll every N s to detect the real client (0 = off)")
+    ap.add_argument("--silence", type=float, default=RECONNECT_SILENCE_S,
+                    help="reconnect after this many seconds without a byte (a converter restart leaves the "
+                         "connection dead without notice; default %(default)g, 0 = never)")
     ap.add_argument("--status", type=float, default=600, help="status line every N seconds (default 600)")
     ap.add_argument("--raw", action="store_true", help="also keep a raw bus log (.log)")
     ap.add_argument("--out", help="log name (default keepalive_<time>, in captures/)")
