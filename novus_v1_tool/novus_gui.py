@@ -335,6 +335,8 @@ def main_page() -> None:
     send_sw.on_value_change(set_send)
 
     status = ui.label().classes("font-mono")
+    fans_alarm = ui.label().classes("font-mono font-bold text-white bg-red-700 p-2 rounded")
+    fans_alarm.visible = False
     with ui.row().classes("items-center"):
         panel_line = ui.label().classes("font-mono font-bold")
         take_btn = ui.button("Answer as 02 again ...", on_click=lambda: confirm_take_over()).props("color=red")
@@ -851,6 +853,16 @@ def main_page() -> None:
                                + f"   polls to 02 unanswered: {s.p02_missed}"
                                + (f"   write-back pending: {s.echo['what']}" if s.echo else ""))
             take_btn.visible = bool(s.panel and s.panel_state == "silent")
+            lost = s.fans_lost
+            if lost and not fans_alarm.visible:
+                ui.notify("Fan modules 04/05 no longer polled: the master does not control the fans", type="negative",
+                          timeout=0, close_button=True)
+            fans_alarm.visible = lost
+            if lost:
+                fans_alarm.text = (f"FANS UNCONTROLLED: no poll to 04/05 for {s.quiet_seconds} s, unit not in standby, "
+                                   f"fault {fault_text(s.fault)}. The fans keep their last level. Mains cycle needed"
+                                   + (" - keep this GUI answering as 02 (Send on) during the cycle." if s.panel else
+                                      ", with every registered device answering at start-up."))
             job = s.write_job
             probe_state.text = ("probe: none" if not s.probe else
                                 f"probe: {'running, gap ' + str(s.probe.gaps) if s.probe.active else s.probe.result}")

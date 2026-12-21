@@ -204,5 +204,50 @@ class PanelReplayTest(unittest.TestCase):
         self.assertTrue(ours and 162.5 < ours[0][0] < 164.0, differ)
 
 
+class FansWatchdogTest(unittest.TestCase):
+    """21.12.2026: 02 (the GUI) paused 15 s while running -> fault 92, clock frames only, fans uncontrolled;
+    a mains cycle with 02 answering brought it back."""
+
+    def test_pause_15s_recording(self):
+        path = os.path.join(CAPTURES, "gui_20261221-160746.log")
+        if not os.path.exists(path):
+            self.skipTest("recording not here")
+        events, flips = [], []
+        s = Session([], False, events.append)
+        next_tick, lost = 1000.0, False
+        for t, data in read_recording(path):
+            while t >= next_tick:
+                s.tick(next_tick, False)
+                if s.fans_lost != lost:
+                    lost = s.fans_lost
+                    flips.append((lost, next_tick / 1000))
+                next_tick += 1000
+            s.feed(data, t, t)
+        # Pause started at 1937.7 s, fault 92 at 1948.1 s, mains off ~2111 s, fans polled again ~2130 s.
+        self.assertEqual(len(flips), 2, flips)
+        self.assertTrue(flips[0][0])
+        self.assertTrue(1948 <= flips[0][1] <= 1962, flips)
+        self.assertFalse(flips[1][0])
+        self.assertTrue(2128 <= flips[1][1] <= 2135, flips)
+        self.assertTrue(any("WARNING: fan modules 04/05 not polled" in e and "= 92 (" in e for e in events),
+                        [e for e in events if "fan modules" in e])
+        self.assertTrue(any(e.startswith("fan modules 04/05 polled again after") for e in events))
+
+    def test_not_in_standby_or_mains_off(self):
+        """Standby (no fan polls, clock says mode 8) and a dead bus never trip it."""
+        for name in ("panel_back_20261221.log",):
+            path = os.path.join(CAPTURES, name)
+            if not os.path.exists(path):
+                continue
+            s = Session([], False, lambda _: None)
+            next_tick = 1000.0
+            for t, data in read_recording(path):
+                while t >= next_tick:
+                    s.tick(next_tick, False)
+                    self.assertFalse(s.fans_lost, (name, next_tick))
+                    next_tick += 1000
+                s.feed(data, t, t)
+
+
 if __name__ == "__main__":
     unittest.main()

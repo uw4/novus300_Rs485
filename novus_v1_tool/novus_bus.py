@@ -539,14 +539,31 @@ class Session:
             self.silent_seconds += 1
             if self.silent_seconds == 3:
                 self.event("bus silent for 3 s (unit switched off at the mains?)")
-        # Fan modules 04/05 are polled ~20x/s while the unit runs or starts. None for 10 s
-        # while the clock broadcast still arrives and says it is not in standby = the 093
-        # hang seen on 2026-12-15. Without clock frames the bus is dead (mains off): no warning.
+        # Fan-module watchdog. 04/05 are polled ~20x/s while the unit runs or starts. None for 10 s
+        # while the clock broadcast still arrives and says it is not in standby = the master has
+        # stopped serving the bus: the 093 start-up hang (2026-12-15), or a registered device that
+        # stayed silent ~10 s (02 paused 15 s on 2026-12-21: fault 92, clock frames only). The fans
+        # then keep their last level, uncontrolled, until a mains cycle. Without clock frames the
+        # bus is dead (mains off): no warning.
+        # A dead bus (mains off) keeps an alarm until 04/05 are polled again (or standby).
         stuck = not fan_new and clock_new and self.state is not None and self.state[0] != 8
+        dead = not fan_new and not clock_new
+        if dead:
+            return
+        if not stuck and self.quiet_seconds >= FANS_LOST_S:
+            self.event(f"fan modules 04/05 polled again after {self.quiet_seconds} s" if fan_new else
+                       "fan-module watchdog cleared: unit in standby (04/05 not polled in standby)")
         self.quiet_seconds = self.quiet_seconds + 1 if stuck else 0
-        if self.quiet_seconds == 10:
-            self.event("WARNING: fan modules 04/05 not polled for 10 s although the unit is not in "
-                       "standby - master start-up may be stuck (error 093). Stop, mains reset, dry-run check.")
+        if self.quiet_seconds == FANS_LOST_S:
+            self.event(f"WARNING: fan modules 04/05 not polled for {FANS_LOST_S} s although the unit is not in "
+                       "standby - the master no longer controls the fans (they keep the last level). "
+                       f"Fault {fault_text(self.fault)}. Mains cycle needed, with every registered device "
+                       "answering at start-up; then dry-run check.")
+
+    @property
+    def fans_lost(self) -> bool:
+        """Watchdog: the master has stopped polling the fan modules while the unit is on."""
+        return self.quiet_seconds >= FANS_LOST_S
 
     def log_page(self, now: float, dest: int, page: int, data: bytes, note: str = "") -> None:
         if self.pages_out:
@@ -938,7 +955,8 @@ def parse_addrs(ap: argparse.ArgumentParser, text: str) -> list[int]:
     return addrs
 
 
-RECONNECT_SILENCE_S = 5.0  # no byte for this long: reconnect (the bus is never quiet this long while powered)
+RECONNECT_SILENCE_S = 5.0
+FANS_LOST_S = 10  # fan-module watchdog: seconds without a poll to 04/05 while the unit is on  # no byte for this long: reconnect (the bus is never quiet this long while powered)
 
 
 class BusLink:

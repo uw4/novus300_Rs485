@@ -56,7 +56,7 @@ After an update of `novus_keepalive.py` or `novus_bus.py`, copy both again and r
 
 The converter can restart with the unit's mains (21.12.2026). Open connections then stay dead without any notice, and a keep-alive on such a connection never answers `07` again: after the power cut the unit hung in start-up until the keep-alive was restarted by hand. The keep-alive, the GUI and `novus_bus.py` therefore reconnect when no byte arrived for 5 s (keep-alive: `--silence`, 0 = never). While the unit is powered the bus is never quiet that long; while the mains is off they keep reconnecting quietly (logged every 10th time).
 
-## Test drive as the panel (`02`) – not yet run on the unit
+## Test drive as the panel (`02`) – done 21.12.2026
 
 The GUI can take the place of the original TFT panel: Accessory **"02 panel (original unplugged!)"**. In this role it:
 
@@ -66,6 +66,13 @@ The GUI can take the place of the original TFT panel: Accessory **"02 panel (ori
 - **falls silent** at the first answer at `02` that is not ours (the converter does not echo our own frames) and stays silent until "Answer as 02 again". The status line shows the state and how many polls to `02` nobody answered.
 
 Replays of five recordings (one of 8 h) give the same answers as the original panel; the only differences are our write-backs, about 1 s earlier than the panel's. Not supported: the time program (record 10), the panel's menus for other settings (use "Write one record").
+
+**Result 21.12.2026** (EWT-Klappe unticked, panel unplugged; `captures/gui_20261221-160746.*`, `captures/panel_only02_20261221.*`):
+
+- **Nobody at `02`:** at mains-on the master polls `02` three times (~20 ms apart), scans, then the bus goes silent indefinitely. It never tries `02` again: whatever replaces the panel must be connected, Send on and not "silent", before the mains comes on.
+- **GUI as `02`:** answering the 3rd of those polls is enough. The master sent all 16 pages, started at level 1 by itself after ~15 s, and granted every write (levels 2/3/1, standby, on) within ~30 ms; the clock frame followed ~0.4 s later.
+- **Pause as `02` while running:** 3 s and 8 s are harmless (the master retries `02` once a second instead of ~9/s and holds its pages back). 15 s: after ~10 s fault 92 (missing device `02`); the master then sends only clock frames, polls neither `02` nor the fan modules, and the **fans keep their last level, uncontrolled**, until a mains cycle (with the GUI still answering as `02`). So never restart the GUI while it is the panel and the mains is on.
+- **Fan-module watchdog:** the GUI shows a red "FANS UNCONTROLLED" banner (and the log a WARNING) when `04`/`05` have not been polled for 10 s while the clock frame says the unit is not in standby. It stays through a mains-off and clears when the fan modules are polled again.
 
 Steps, each with a fresh log name:
 
