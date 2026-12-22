@@ -22,6 +22,7 @@ from .const import (
     CONF_AWAY_DURATION_MINUTES,
     CONF_BAUDRATE,
     CONF_DAILY_TIME_SYNC,
+    CONF_XOR_DAILY_TIME_SYNC,
     CONF_DYNAMIC_BUS_ADDRESSES,
     CONF_BOOST_DURATION_MINUTES,
     CONF_FILTER_INTERVAL_DAYS,
@@ -341,9 +342,6 @@ class NovusConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return NovusOptionsFlow(config_entry)
 
 
-XOR_WRITE_FORCE = "xor_write_force"  # dialog only: enable although 07 seems answered
-
-
 class NovusOptionsFlow(config_entries.OptionsFlow):
     _dialog = "plant"
 
@@ -433,11 +431,13 @@ class NovusOptionsFlow(config_entries.OptionsFlow):
         return bool(coordinator is not None and coordinator.xor_write_enabled)
 
     def _xor_settings_fields(self, user_input=None) -> dict:
-        """XOR with write access: the record-30 settings and the daily clock sync."""
+        """XOR with write access: the record-30 settings and the daily clock sync (opt-in)."""
         fields: dict = {
             vol.Required(
-                CONF_DAILY_TIME_SYNC,
-                default=self._value(CONF_DAILY_TIME_SYNC, DEFAULT_DAILY_TIME_SYNC),
+                CONF_XOR_DAILY_TIME_SYNC,
+                default=bool((user_input or {}).get(
+                    CONF_XOR_DAILY_TIME_SYNC, self._value(CONF_XOR_DAILY_TIME_SYNC, False)
+                )),
             ): bool,
         }
         unit = self._unit()
@@ -511,7 +511,7 @@ class NovusOptionsFlow(config_entries.OptionsFlow):
             )
         return self._save({
             CONF_HARDWARE_PROFILE: values[CONF_HARDWARE_PROFILE],
-            CONF_DAILY_TIME_SYNC: bool(values.get(CONF_DAILY_TIME_SYNC, DEFAULT_DAILY_TIME_SYNC)),
+            CONF_XOR_DAILY_TIME_SYNC: bool(values.get(CONF_XOR_DAILY_TIME_SYNC, False)),
             **settings,
         })
 
@@ -531,9 +531,7 @@ class NovusOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             wanted = bool(user_input[CONF_XOR_WRITE])
             if wanted and not enabled:
-                # "Enable anyway" overrides only the guess who answers 07; never stored.
-                force = bool(user_input.get(XOR_WRITE_FORCE, False))
-                problems = coordinator.xor_write_problems(german, force=force)
+                problems = coordinator.xor_write_problems(german)
                 if not problems:
                     return self._save({CONF_XOR_WRITE: True})
                 errors["base"] = "xor_write_blocked"
@@ -541,8 +539,6 @@ class NovusOptionsFlow(config_entries.OptionsFlow):
             else:
                 return self._save({CONF_XOR_WRITE: wanted})
         fields = {vol.Required(CONF_XOR_WRITE, default=enabled): bool}
-        if not enabled:
-            fields[vol.Optional(XOR_WRITE_FORCE, default=False)] = bool
         return self.async_show_form(
             step_id="xor_write",
             data_schema=vol.Schema(fields),

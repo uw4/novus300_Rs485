@@ -190,8 +190,8 @@ Einschalten:
    EWT-Klappe schreiben** anhaken und speichern. Der Dialog zeigt den Status und
    lehnt ab, solange der Bus keine Daten oder eine Störung zeigt, ein anderes
    Gerät auf `07` antwortet oder die Verbindung ein REAL_COM-Konverter ist.
-   **Trotzdem einschalten (07-Prüfung)** übergeht nur die Vermutung, wer auf
-   `07` antwortet.
+   Solange unklar ist, wer auf `07` antwortet (Home Assistant beobachtet den Bus
+   30 s), kurz darauf noch einmal versuchen.
 2. Am Panel im Setup **EWT-Klappe** anhaken. Home Assistant antwortet innerhalb
    weniger Sekunden.
 
@@ -202,6 +202,14 @@ Einschalten:
 >   nicht mehr ab. EWT-Klappe am Panel abhaken behebt das sofort, oder die
 >   Anlage 30 Sekunden vom Netz trennen.
 > - Nach einem **Stromausfall** startet die Anlage erst, wenn `07` antwortet.
+> - **`07` muss frei sein:** Nicht einschalten, wenn die Anlage eine EWT-Klappe
+>   hat oder ein anderes Home Assistant oder das GUI-Werkzeug auf `07` antwortet.
+>   Home Assistant prüft das, kann es aber nicht beweisen: Ein anderer Client am
+>   selben Konverter ist nie sichtbar. Auch ein Erdwärmetauscher allein sagt
+>   darüber nichts aus.
+> - Stellt sich die Verbindung später als **REAL_COM** heraus, antwortet Home
+>   Assistant nicht mehr auf `07` und protokolliert einen Fehler; mit angehakter
+>   EWT-Klappe und ohne Keep-alive folgt Störung 097.
 >
 > Der optionale Keep-alive (`novus_v1_tool/novus_keepalive.py`, als Dienst
 > eingerichtet mit `novus_v1_tool/deploy/install_keepalive.sh`) läuft auf einem
@@ -219,7 +227,7 @@ auf die Freigabe und wird durch die eigene Meldung der Anlage bestätigt:
 | Prozentwerte Stufe 1–3, Stoßlüftungs- und Abwesend-Dauer | Konfigurieren → Allgemein und Anlageneinstellungen |
 | Lüfterdisbalance je Stufe (−50 bis +50 %, ganze Prozent) | Konfigurieren → Allgemein und Anlageneinstellungen |
 | Filter-Reset | `button.novus300_filter_reset`, `novus300bus.reset_filter` |
-| Uhrzeit | `novus300bus.sync_clock`, **Uhrzeit täglich synchronisieren** |
+| Uhrzeit | `novus300bus.sync_clock`; täglich nur mit **Uhrzeit der Anlage täglich stellen (schreibt automatisch)**, standardmäßig aus |
 
 **Nicht möglich:** **Einschalten** (im Standby fragt der Master `07` nicht ab;
 am Panel einschalten), das Filterintervall und die Frostschutzschwelle.
@@ -375,7 +383,7 @@ diesen Helfer und sind ebenfalls nur bei Panel-Modus Automatik verfügbar.
 | **Baudrate** | Busgeschwindigkeit. | 9600 |
 | **Parität** | Physische UART-Einstellung; `socket://` konfiguriert den entfernten Konverter nicht. | Profil-/adapterabhängig: Referenz-Schreibbridge mit MARK; XOR-Empfang aus Ticket #10 mit 8N1. |
 | **Dynamische Bus-Adressen akzeptieren (experimentell)** | Bei Einrichtung oder unter **Neu konfigurieren → Schnittstelle: RS-485-Bus**: akzeptiert zusätzlich CRC-gültige Empfangsframes mit abweichendem ersten Headerbyte (bisher nur `00/01`). Das zweite Headerbyte ist bereits uneingeschränkt. Schreibziele, Bus-Timing und Registerdekodierung bleiben unverändert; keine automatische Gerätezuordnung. Kein belegter Fix für Issue #10. | aus |
-| **Uhrzeit täglich synchronisieren** | Setzt Datum und Uhrzeit der Anlage täglich um 03:00 auf die Zeit von Home Assistant und prüft die Abweichung. | an |
+| **Uhrzeit täglich synchronisieren** | Setzt Datum und Uhrzeit der Anlage täglich um 03:00 auf die Zeit von Home Assistant und prüft die Abweichung. XOR-Anlagen haben eine eigene Option, **Uhrzeit der Anlage täglich stellen (schreibt automatisch)**. | an (XOR: aus) |
 | **Lüftungsstufe 1 / 2 / 3 (%)** | Lüfter-Prozentwert der drei Stufen, wird in die Anlage geschrieben. Es muss gelten: 17 % ≤ Stufe 1 < Stufe 2 < Stufe 3 ≤ 100 %, sonst zeigt der Dialog einen Fehler. Zeigt den ursprünglichen Wert, auch wenn gerade ein Prozentwert Stufe 1 oder 3 vorübergehend überschreibt. | 35 / 60 / 90 % |
 | **Stufe 1 / 2 / 3: Disbalance (%)** | Separate Feineinstellung gemeinsam mit jeder Stufe gruppiert. Empfangene Werte werden gemerkt; unbekannte Werte bleiben leer und werden ohne Eingabe nicht geschrieben. | −50 bis +50 %, Schritt 0,5 |
 | **Dauer Stoßlüftung** | Wie lange die Stoßlüftung nach `button.novus300_boost` läuft. Auswahl in 5-Minuten-Schritten (5–120). | 15 min |
@@ -581,6 +589,10 @@ Die Option **Uhrzeit täglich synchronisieren** (standardmäßig an) stellt Datu
 und Uhrzeit der Anlage jeden Tag um 03:00 auf die lokale Home-Assistant-Zeit und
 prüft das Ergebnis am Zeit-Broadcast der Anlage. Voraussetzung ist die
 `socket://`-Bridge.
+
+Bei XOR-Anlagen wirkt diese Option nicht. Mit Schreibzugang über EWT-Klappe macht
+die eigene Option **Uhrzeit der Anlage täglich stellen (schreibt automatisch)**
+dasselbe über `07`. Sie ist standardmäßig aus und muss bewusst eingeschaltet werden.
 
 ## Schreibschutz der Bridge
 

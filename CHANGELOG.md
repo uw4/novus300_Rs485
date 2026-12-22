@@ -2,8 +2,13 @@
 
 Date-based versioning: `YEAR.MONTH.DAY`. Deutsch: [CHANGELOG.de.md](CHANGELOG.de.md)
 
-## Unreleased
+## 2026.12.22b1
 
+- **A cancelled XOR write is no longer sent:** if the call is cancelled before the unit grants the write, it is withdrawn; a grant that still follows is left unanswered. After the grant it may still go out.
+- **Failed XOR sends are reported:** a write counts as sent only once the connection took every byte. An error or a partial send makes it fail, even if the panel happens to show the wanted value. A request that could not be sent is repeated at the next poll.
+- **REAL_COM is enforced at runtime:** with write access already on, Home Assistant sends nothing on a REAL_COM connection: no reply at `07`, no write. Every connection is checked anew. It logs an error; with EWT-Klappe ticked and no keep-alive, fault 097 follows.
+- **Daily clock sync on XOR is a separate opt-in, off by default:** "Set the unit's clock daily (automatic write)". The CRC16 option "Synchronize time daily" no longer has any effect on XOR, so **existing XOR setups must switch the new option on** to keep the daily sync.
+- **"Enable anyway (07 check)" is removed.** The dialog now starts with the risks (fault 097, power cut, `07` must be free) and says that the check cannot prove that `07` is free.
 - **Read-only XOR builds:** with `XOR_WRITE_AVAILABLE = False` in `const.py`, nothing is ever sent on the XOR bus: no reply at `07`, no write, no clock sync. A saved write access option is ignored and its dialog is hidden. Diagnostics show `write_available`. The normal build keeps `True` and behaves as before. The CRC16 profile is not affected.
 - **New test that nothing is sent:** the real read loop runs over a synthetic `07` session and all recordings, with write access off, with an LED or unknown panel and in a read-only build; every write call is refused in the same cases. A control run with write access on shows that the test would see a reply.
 - **Recordings in Git and CI:** five anonymized extracts of a TFT unit in `tests/fixtures/xor` (modes and restart, fault 97, a write granted to `07`, frost stop, REAL_COM), made with `tools/export_xor_fixture.py`. A new workflow runs all tests on them; private recordings are replayed as well where present, empty files are ignored.

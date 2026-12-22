@@ -78,6 +78,7 @@
         "data": {
           "hardware_profile": "Hardware / firmware profile",
           "daily_time_sync": "Synchronize time daily",
+          "xor_daily_time_sync": "Set the unit's clock daily (automatic write)",
           "boost_duration_minutes": "Boost duration",
           "away_duration_minutes": "Away: ventilation time (min/h)",
           "show_fan_levels": "Show levels instead of automatic when the fan is set by percentage",
@@ -107,6 +108,9 @@
               "fan_level_3_imbalance": "Fan imbalance (%)"
             }
           }
+        },
+        "data_description": {
+          "xor_daily_time_sync": "Writes the clock to the unit every day at 03:00 through 07, without further confirmation. Off by default."
         }
       },
       "advanced": {
@@ -197,13 +201,9 @@
       },
       "xor_write": {
         "title": "Write access via EWT-Klappe (beta)",
-        "description": "Home Assistant answers the Novus bus as the EWT-Klappe (address 07) and can then write, e.g. switch the mode. Only with the TFT panel.\n\n1. Enable this and save.\n2. At the panel, tick EWT-Klappe in Setup. Home Assistant answers within a few seconds.\n\n**Important:** if Home Assistant is away for more than about 10 seconds (restart, update, crash), the Novus shows fault 097 and stops polling its fan modules. Clear it by unticking EWT-Klappe at the panel (at once), or by switching the unit off at the mains for 30 seconds. With EWT-Klappe ticked, the unit also does not start after a power cut until address 07 answers.\n\nTo avoid both, run the optional keep-alive (`novus_keepalive.py`) on a device that is always on (NAS, Raspberry Pi). It answers 07 only while Home Assistant does not.\n\nSwitching this off returns to read-only: Home Assistant stops answering at 07, and EWT-Klappe stays ticked (the keep-alive takes over, or untick EWT-Klappe at the panel). To unregister 07 instead, press \"Unregister EWT-Klappe (07)\" first: Home Assistant unticks it, and the unit shows no fault.\n\nStatus: {status}",
+        "description": "**Read this first. Enabling makes Home Assistant part of the unit's bus.**\n\n- **Fault 097:** if Home Assistant is away for more than about 10 seconds (restart, update, crash), the unit shows fault 097 and stops polling its fan modules. Clear it by unticking EWT-Klappe at the panel (at once), or by switching the unit off at the mains for 30 seconds.\n- **Power cut:** with EWT-Klappe ticked, the unit does not start until address 07 answers.\n- **07 must be free:** do not enable this if your unit has an EWT damper, or if another Home Assistant or the GUI tool answers at 07. Home Assistant checks this, but the check cannot prove that 07 is free. A ground heat exchanger alone does not tell either.\n\nThe optional keep-alive (`novus_keepalive.py`) on a device that is always on (NAS, Raspberry Pi) avoids the first two: it answers 07 only while Home Assistant does not.\n\n**What it does:** Home Assistant answers the Novus bus as the EWT-Klappe (address 07) and can then write, e.g. switch the mode. Only with the TFT panel, and not through a REAL_COM converter. Nothing is written automatically; the daily clock sync is a separate option in \"General and unit settings\", off by default.\n\n1. Enable this and save.\n2. At the panel, tick EWT-Klappe in Setup. Home Assistant answers within a few seconds.\n\nSwitching this off returns to read-only: Home Assistant stops answering at 07, and EWT-Klappe stays ticked (the keep-alive takes over, or untick EWT-Klappe at the panel). To unregister 07 instead, press \"Unregister EWT-Klappe (07)\" first: Home Assistant unticks it, and the unit shows no fault.\n\nStatus: {status}",
         "data": {
-          "xor_write": "Write via EWT-Klappe",
-          "xor_write_force": "Enable anyway (07 check)"
-        },
-        "data_description": {
-          "xor_write_force": "Only if you know who answers 07: overrides the check that 07 is not already answered by another Home Assistant or the GUI tool. Replies seen on the bus, faults and the other limits still apply."
+          "xor_write": "Write via EWT-Klappe"
         }
       }
     },

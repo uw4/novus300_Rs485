@@ -206,7 +206,7 @@ class ReadOnlyBuildTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_dialog_is_hidden_and_refused(self):
         self.assertEqual(list((await self.flow().async_step_init())["menu_options"]), ["general"])
-        for user_input in (None, {"xor_write": True, "xor_write_force": True}):
+        for user_input in (None, {"xor_write": True}):
             result = await self.flow().async_step_xor_write(user_input)
             self.assertEqual(result, {"reason": "read_only"})
 

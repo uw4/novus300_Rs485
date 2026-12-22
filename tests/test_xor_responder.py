@@ -35,6 +35,14 @@ from novus_keepalive import KeepAlive  # noqa: E402  (the deployed keep-alive, u
 POLL07 = build(0x07, 0x01)
 
 
+def feed(responder: XorResponder, frame: bytes, now: float) -> bytes | None:
+    """Feed a frame and report the reply as sent, as the coordinator does."""
+    reply = responder.feed(frame, now)
+    if reply is not None:
+        responder.sent(reply, now)
+    return reply
+
+
 class Master:
     def __init__(self, ha: XorResponder | None, keepalive: KeepAlive | None = None,
                  ka_first: bool = True, collide: bool = False) -> None:
@@ -53,7 +61,7 @@ class Master:
 
     # what every client on the bus receives
     def _bus(self, frame: bytes) -> tuple[bytes | None, bytes | None]:
-        ha = self.ha.feed(frame, self.t) if self.ha and self.ha_alive else None
+        ha = feed(self.ha, frame, self.t) if self.ha and self.ha_alive else None
         ka = self.ka.frame(frame, self.t * 1000) if self.ka else None
         if ha is not None:
             self.ha_replies.append((self.t, frame, ha))
@@ -78,7 +86,7 @@ class Master:
             return
         page = granted_page(flag)
         self.t += 0.005
-        data = self.ha.feed(build(0x07, 0x03, bytes((page, 0x10))), self.t) if self.ha_alive else None
+        data = feed(self.ha, build(0x07, 0x03, bytes((page, 0x10))), self.t) if self.ha_alive else None
         if self.ka:
             self.ka.frame(build(0x07, 0x03, bytes((page, 0x10))), self.t * 1000)
         if data is None or data[0] != 0x01 or data[2] != 0x04:
@@ -193,8 +201,8 @@ class FrameTest(unittest.TestCase):
         for dest in (0x02, 0x03, 0x04, 0x05, 0x06, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17):
             for kind, payload in ((0x01, b""), (0x04, bytes(17)), (0x03, b"\x60\x10")):
                 t += 1
-                self.assertIsNone(ha.feed(build(dest, kind, payload), t))
-        self.assertIsNone(ha.feed(build(0x07, 0x03, b"\x60\x10"), t + 1))  # grant we never asked for
+                self.assertIsNone(feed(ha, build(dest, kind, payload), t))
+        self.assertIsNone(feed(ha, build(0x07, 0x03, b"\x60\x10"), t + 1))  # grant we never asked for
 
 
 class ResponderTest(unittest.TestCase):
@@ -268,12 +276,12 @@ class ResponderTest(unittest.TestCase):
 
     def test_unexpected_grant_fails_and_sends_nothing(self):
         ha = XorResponder(resume=True)
-        ha.feed(POLL07, 1.0)
+        feed(ha, POLL07, 1.0)
         job = ha.request_write(0x00, b"\x01", 1.0, byte=9)
-        self.assertEqual(ha.feed(POLL07, 1.2)[3], 0xB7)
-        self.assertIsNone(ha.feed(build(0x07, 0x03, b"\xa0\x10"), 1.21))
+        self.assertEqual(feed(ha, POLL07, 1.2)[3], 0xB7)
+        self.assertIsNone(feed(ha, build(0x07, 0x03, b"\xa0\x10"), 1.21))
         self.assertEqual((job.state, job.reason), ("failed", "unexpected grant a0 10"))
-        self.assertEqual(ha.feed(POLL07, 1.4), POLL_REPLY)
+        self.assertEqual(feed(ha, POLL07, 1.4), POLL_REPLY)
 
     def test_mains_cycle_needs_a_new_join(self):
         master = Master(XorResponder())

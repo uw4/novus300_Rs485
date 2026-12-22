@@ -44,7 +44,9 @@ CONF_TINKERFORGE_HOST: Final = "tinkerforge_host"
 CONF_TINKERFORGE_PORT: Final = "tinkerforge_port"
 CONF_TINKERFORGE_UID: Final = "tinkerforge_uid"
 CONF_FAN_AUTOMATIC_ENTITY: Final = "fan_automatic_entity"
-CONF_DAILY_TIME_SYNC: Final = "daily_time_sync"
+CONF_DAILY_TIME_SYNC: Final = "daily_time_sync"  # CRC16 only
+# XOR: a separate opt-in, off by default, so that a saved or default CRC16 option never writes.
+CONF_XOR_DAILY_TIME_SYNC: Final = "xor_daily_time_sync"
 CONF_SHOW_FAN_LEVELS: Final = "show_fan_levels"
 DEFAULT_SHOW_FAN_LEVELS: Final = False
 CONF_FILTER_INTERVAL_DAYS: Final = "filter_interval_days"

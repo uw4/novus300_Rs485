@@ -138,6 +138,7 @@ class ResponderReplay:
             self.responder.tick(t)
             reply = self.responder.feed(frame, t)
             if reply is not None:
+                self.responder.sent(reply, t)
                 self.replies.append((t, frame, reply))
         self.responder.tick(float("inf"))
         self.grants = len(grants)

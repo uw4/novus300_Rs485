@@ -180,8 +180,8 @@ To enable it:
 1. **Configure → Write access via EWT-Klappe (beta)** → tick **Write via
    EWT-Klappe** and save. The dialog shows the current status and refuses while
    the bus shows no data or a fault, another device answers at `07`, or the
-   connection is a REAL_COM converter. **Enable anyway (07 check)** overrides
-   only the guess about who answers `07`.
+   connection is a REAL_COM converter. While it is not yet clear who answers
+   `07` (Home Assistant watches the bus for 30 s), try again shortly.
 2. At the panel, tick **EWT-Klappe** in Setup. Home Assistant answers within a
    few seconds.
 
@@ -192,6 +192,13 @@ To enable it:
 >   Untick EWT-Klappe at the panel to clear it at once, or switch the unit off
 >   at the mains for 30 seconds.
 > - After a **power cut**, the unit does not start until `07` answers.
+> - **`07` must be free:** do not enable this if the unit has an EWT damper, or
+>   if another Home Assistant or the GUI tool answers at `07`. Home Assistant
+>   checks this but cannot prove it: another client of the same converter is
+>   never seen. A ground heat exchanger alone does not tell either.
+> - If the connection turns out to be **REAL_COM** later, Home Assistant stops
+>   answering at `07` and logs an error; fault 097 follows if EWT-Klappe is
+>   ticked and no keep-alive runs.
 >
 > The optional keep-alive (`novus_v1_tool/novus_keepalive.py`, installed as a
 > service with `novus_v1_tool/deploy/install_keepalive.sh`) runs on an always-on
@@ -209,7 +216,7 @@ is confirmed by the unit's own report of the new value:
 | Level percentages 1–3, boost and away durations | Configure → General and unit settings |
 | Fan imbalance per level (−50 to +50 %, whole percent) | Configure → General and unit settings |
 | Filter reset | `button.novus300_filter_reset`, `novus300bus.reset_filter` |
-| Clock | `novus300bus.sync_clock`, **Synchronize time daily** |
+| Clock | `novus300bus.sync_clock`; daily only with **Set the unit's clock daily (automatic write)**, off by default |
 
 **Not possible:** switching **on** (in standby the master does not poll `07`;
 switch on at the panel), the filter interval, and the frost threshold.
@@ -355,7 +362,7 @@ Open **Settings → Devices & services → Paul Novus 300 RS-485 Bus → gear ic
 | **Baud rate** | Bus speed. | 9600 |
 | **Parity** | Physical UART setting; `socket://` does not configure the remote converter. | Profile/adapter-specific: the reference write bridge uses MARK; issue #10 XOR reception uses 8N1. |
 | **Accept dynamic bus addresses (experimental)** | During setup or under **Reconfigure → Interface: RS-485 bus**: also accepts CRC-valid receive frames with a different first header byte (previously only `00/01`). The second header byte is already unrestricted. Write destinations, bus timing and register decoding stay unchanged; no automatic device mapping. Not a confirmed fix for issue #10. | off |
-| **Synchronize time daily** | Sets the unit's date and time to Home Assistant's time every day at 03:00 and checks the drift. | on |
+| **Synchronize time daily** | Sets the unit's date and time to Home Assistant's time every day at 03:00 and checks the drift. XOR units have their own option, **Set the unit's clock daily (automatic write)**. | on (XOR: off) |
 | **Ventilation level 1 / 2 / 3 (%)** | Fan percentage of the three levels, written to the unit. Must satisfy 17 % ≤ level 1 < level 2 < level 3 ≤ 100 %, otherwise the dialog shows an error. Shows the original value even while a percentage temporarily overrides level 1 or 3. | 35 / 60 / 90 % |
 | **Level 1 / 2 / 3: fan imbalance (%)** | Independent fine adjustment grouped with each level. Values are remembered from the bus; unknown values stay blank and are not written unless entered. | −50 to +50 %, step 0.5 |
 | **Boost duration** | How long the boost level runs after `button.novus300_boost`. Dropdown in 5-minute steps (5–120). | 15 min |
@@ -558,6 +565,10 @@ This project is licensed under [GPL-3.0-only](LICENSE).
 The option **Synchronize time daily** (on by default) sets the unit's date and
 time to Home Assistant's local time every day at 03:00 and verifies the result
 from the unit's clock broadcast. It requires the `socket://` bridge.
+
+On XOR units this option has no effect. With write access via EWT-Klappe, the
+separate option **Set the unit's clock daily (automatic write)** does the same
+through `07`. It is off by default and must be enabled explicitly.
 
 ## Bridge write protection
 

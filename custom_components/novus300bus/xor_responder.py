@@ -18,6 +18,8 @@ returns the frame to send at once, or None. It is a reduced novus_v1_tool/novus_
   (1-15 bytes, at the byte address record + byte - 1), e.g. 01 02 04 08 0m = mode m.
   If the master polls 07 again without a grant (another client's reply came first, e.g. the
   keep-alive while it hands back), the request is repeated, for up to WRITE_TIMEOUT seconds.
+- Whoever sends the returned frame reports the result with sent(): only a frame that went out
+  completely makes a write "sent". Until the grant a write can be cancelled with cancel().
 
 Times are in seconds (monotonic); the tests run on virtual time.
 """
@@ -42,6 +44,7 @@ SILENCE = 3.0  # no frame for this long: mains off (or reconnect); a power-on sc
 SCAN_GAP = 0.06  # scan polls to 07 come 19 ms apart; answered polls about 135 ms, waiting ~1 s
 JOIN_POLLS = 3  # non-scan polls to 07 that show EWT-Klappe is ticked
 WRITE_TIMEOUT = 8.0  # the keep-alive keeps answering up to 5 s after a host comes back
+SEND_TIMEOUT = 2.0  # the connection must have taken a granted data frame by then
 
 
 # Who answers 07 while Home Assistant does not: a client on the same network converter is not
@@ -189,12 +192,6 @@ def check_write(record: int, byte: int, data: bytes) -> str:
     return spec.what
 
 
-def write_frames(record: int, byte: int, data: bytes) -> tuple[bytes, bytes]:
-    """The poll reply with the request and the data frame such a write sends."""
-    request = build(MASTER, 0x02, bytes((request_flag(request_page(record)), 0x01, 0x00)))
-    return request, build(MASTER, DATA, bytes((record + byte - 1,)) + bytes(data))
-
-
 def request_page(record: int) -> int:
     """07's numbering of a master record (16.12.2026: record 00 -> 60, 40 -> a0)."""
     return (record + 0x60) & 0xFF
@@ -212,7 +209,11 @@ def granted_page(flag: int) -> int:
 
 @dataclass
 class WriteJob:
-    """One write: pending -> requested -> sent, or failed (with a reason)."""
+    """One write: pending -> requested -> sending -> sent, or failed (with a reason).
+
+    The grant (requested -> sending) is the point of no return: a write cancelled before it
+    is never sent, one cancelled after it may still go out.
+    """
 
     record: int
     address: int  # data address in the master's numbering: the record, or record + byte - 1
@@ -221,7 +222,10 @@ class WriteJob:
     state: str = "pending"
     tries: int = 0
     reason: str = ""
+    granted_at: float | None = None
     sent_at: float | None = None
+    send_error: str = ""  # the last request that could not be sent
+    request: bytes = field(default=b"", repr=False)
     frame: bytes = field(default=b"", repr=False)
     # Called at the grant (reader thread) to build the data then, e.g. the current time.
     refresh: Callable[[], bytes] | None = field(default=None, repr=False)
@@ -246,7 +250,8 @@ class XorResponder:
         self.last_frame_at: float | None = None
         self.last_poll_at: float | None = None
         self.wait_polls = 0  # non-scan polls to 07 since the last silence
-        self.stats = {"polls": 0, "answered": 0, "scan_polls": 0, "pages": 0, "grants": 0, "writes": 0}
+        self.stats = {"polls": 0, "answered": 0, "scan_polls": 0, "pages": 0, "grants": 0, "writes": 0,
+                      "send_errors": 0}
         self.last_sent: tuple[bytes, float] | None = None
 
     # -- writes ---------------------------------------------------------------------------
@@ -277,19 +282,68 @@ class XorResponder:
     def tick(self, now: float) -> WriteJob | None:
         """Fail a write that got no grant in time; return it when it just failed."""
         job = self.job
-        if job is not None and not job.done and now - job.created > WRITE_TIMEOUT:
-            job.state = "failed"
-            job.reason = (
-                "07 not polled (EWT-Klappe ticked? unit in standby?)" if job.tries == 0
-                else f"no grant after {job.tries} requests"
-            )
-            return job
-        return None
+        if job is None or job.done:
+            return None
+        if job.state == "sending":
+            if now - job.granted_at <= SEND_TIMEOUT:
+                return None
+            job.reason = "the connection did not take the data in time; it may still go out"
+        elif now - job.created <= WRITE_TIMEOUT:
+            return None
+        elif job.send_error:
+            job.reason = f"the request could not be sent: {job.send_error}"
+        elif job.tries == 0:
+            job.reason = "07 not polled (EWT-Klappe ticked? unit in standby?)"
+        else:
+            job.reason = f"no grant after {job.tries} requests"
+        job.state = "failed"
+        return job
+
+    def cancel(self, job: WriteJob, reason: str = "cancelled") -> bool:
+        """Withdraw a write that is not granted yet; False if it is too late (or done).
+
+        A grant that still follows the request is then left unanswered.
+        """
+        if job.state not in ("pending", "requested"):
+            return False
+        job.state, job.reason = "failed", reason
+        return True
+
+    def leave(self, reason: str) -> None:
+        """Stop answering until 07 joins again; an unsent write fails."""
+        self.joined, self.join_reason = False, ""
+        self.last_poll_at = None
+        self.wait_polls = 0
+        if self.job is not None:
+            self.cancel(self.job, reason)
+
+    def sent(self, frame: bytes, now: float, error: str = "") -> None:
+        """Report how sending a frame returned by feed() went (empty error: all of it)."""
+        if error:
+            self.stats["send_errors"] += 1
+        else:
+            self.last_sent = (frame, now)
+        job = self.job
+        if job is None:
+            return
+        if job.state == "sending" and frame is job.frame:
+            if error:
+                job.state, job.reason = "failed", f"the data could not be sent: {error}"
+            else:
+                job.state, job.sent_at = "sent", now
+                self.stats["writes"] += 1
+        elif job.state == "requested" and frame is job.request:
+            job.send_error = error
+            if error:
+                job.state = "pending"  # not asked: ignore a grant, ask again at the next poll
 
     # -- frames ---------------------------------------------------------------------------
 
     def feed(self, frame: bytes, now: float) -> bytes | None:
-        """Process one valid frame; return the frame to send at once, or None."""
+        """Process one valid frame; return the frame to send at once, or None.
+
+        The caller must report every returned frame with sent().
+        """
         if self.last_frame_at is not None and now - self.last_frame_at > SILENCE:
             # Mains cycle (or reconnect): a power-on scan follows; join again afterwards.
             self.joined, self.join_reason = False, ""
@@ -299,10 +353,7 @@ class XorResponder:
         dest, _, kind = frame[:3]
         if dest != ADDRESS:
             return None
-        reply = self._frame_to_us(kind, frame[3:-1], now)
-        if reply is not None:
-            self.last_sent = (reply, now)
-        return reply
+        return self._frame_to_us(kind, frame[3:-1], now)
 
     def _frame_to_us(self, kind: int, payload: bytes, now: float) -> bytes | None:
         if kind == POLL:
@@ -336,7 +387,8 @@ class XorResponder:
             # e.g. the keep-alive answered first while it hands back): ask (again).
             job.state = "requested"
             job.tries += 1
-            return build(MASTER, 0x02, bytes((request_flag(job.page), 0x01, 0x00)))
+            job.request = build(MASTER, 0x02, bytes((request_flag(job.page), 0x01, 0x00)))
+            return job.request
         return POLL_REPLY
 
     def _grant(self, payload: bytes, now: float) -> bytes | None:
@@ -358,8 +410,7 @@ class XorResponder:
                 return None
             job.data = data
         job.frame = build(MASTER, DATA, bytes((job.address,)) + job.data)
-        job.state, job.sent_at = "sent", now
-        self.stats["writes"] += 1
+        job.state, job.granted_at = "sending", now  # "sent" only once sent() reports it
         return job.frame
 
     def diagnostics(self) -> dict:

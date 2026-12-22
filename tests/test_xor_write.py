@@ -35,6 +35,7 @@ class FakePort:
 
     def write(self, frame):
         self.writes.append(bytes(frame))
+        return len(frame)
 
 
 class Clock:
@@ -184,11 +185,12 @@ class WriteTest(unittest.IsolatedAsyncioTestCase):
                 await self.bus.co.async_write_xor(*args)
         self.assertIsNone(self.bus.co._responder.job)
 
-    async def test_realcom_refuses_writes_containing_fa(self):
+    async def test_realcom_refuses_every_write(self):
         self.bus.join()
-        self.bus.co._transport = type("T", (), {"realcom": True})()
-        with self.assertRaisesRegex(HomeAssistantError, "FA"):
-            await self.bus.co.async_write_xor(0x40, 1, b"\xfa")  # 25.0 degC: data byte FA
+        self.bus.co._transport = SimpleNamespace(realcom=True)
+        for args in ((0x40, 1, b"\xfa"), (0x00, 9, b"\x02")):  # with and without FA
+            with self.assertRaisesRegex(HomeAssistantError, "REAL_COM"):
+                await self.bus.co.async_write_xor(*args)
         self.assertIsNone(self.bus.co._responder.job)
 
     async def test_not_joined_means_ewt_not_ticked(self):
@@ -306,12 +308,11 @@ class EnableCheckTest(unittest.TestCase):
             elapsed, i = elapsed + gap, i + 1
         return bus.co
 
-    def test_another_responder_without_probes_blocks_unless_forced(self):
+    def test_another_responder_without_probes_blocks(self):
         co = self.polled([0.135])  # every poll answered at once: another HA, the GUI tool
         self.assertIn("without the keep-alive's check", " ".join(co.xor_write_problems(False)))
-        self.assertEqual(co.xor_write_problems(False, force=True), [])
-        co._foreign_07 = True  # replies seen on the bus are never forced away
-        self.assertIn("Another device answers", " ".join(co.xor_write_problems(False, force=True)))
+        co._foreign_07 = True
+        self.assertIn("Another device answers", " ".join(co.xor_write_problems(False)))
 
     def test_keep_alive_is_recognized_by_its_probe(self):
         co = self.polled([0.135] * 40 + [1.03])  # one skipped poll about every 6 s
@@ -373,16 +374,16 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("fault 097", form["description_placeholders"]["status"])
         flow._save.assert_not_called()
 
-    async def test_enable_anyway_is_passed_on_and_not_stored(self):
+    async def test_the_check_cannot_be_overridden(self):
+        for enabled in (False, True):
+            flow, co = self.flow(enabled=enabled)
+            fields = [str(k) for k in (await flow.async_step_xor_write())["data_schema"].schema]
+            self.assertEqual(fields, ["xor_write"])
         flow, co = self.flow()
-        fields = [str(k) for k in (await flow.async_step_xor_write())["data_schema"].schema]
-        self.assertEqual(fields, ["xor_write", "xor_write_force"])
-        await flow.async_step_xor_write({"xor_write": True, "xor_write_force": True})
-        co.xor_write_problems.assert_called_with(False, force=True)
-        flow._save.assert_called_once_with({"xor_write": True})
-        flow, _ = self.flow(enabled=True)  # only offered while enabling
-        fields = [str(k) for k in (await flow.async_step_xor_write())["data_schema"].schema]
-        self.assertEqual(fields, ["xor_write"])
+        co.xor_write_problems.return_value = ["Not yet clear who answers at 07"]
+        form = await flow.async_step_xor_write({"xor_write": True, "xor_write_force": True})
+        self.assertEqual(form["errors"], {"base": "xor_write_blocked"})
+        flow._save.assert_not_called()
 
     async def test_disable_just_returns_to_read_only(self):
         flow, co = self.flow(enabled=True)
@@ -618,7 +619,7 @@ class XorSettingsFlowTest(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def form_input(l1=54, l2=55, l3=74, boost="45", away="45"):
-        return {"hardware_profile": "xor", "daily_time_sync": True,
+        return {"hardware_profile": "xor", "xor_daily_time_sync": True,
                 "fan_level_1": {"fan_level_1_percentage": l1},
                 "fan_level_2": {"fan_level_2_percentage": l2},
                 "fan_level_3": {"fan_level_3_percentage": l3},
@@ -627,7 +628,7 @@ class XorSettingsFlowTest(unittest.IsolatedAsyncioTestCase):
     async def test_form_shows_the_settings_only_with_write_access(self):
         flow, _ = self.flow()
         fields = [str(k) for k in (await flow.async_step_general())["data_schema"].schema]
-        self.assertEqual(fields, ["hardware_profile", "daily_time_sync", "fan_level_1",
+        self.assertEqual(fields, ["hardware_profile", "xor_daily_time_sync", "fan_level_1",
                                   "fan_level_2", "fan_level_3", "boost_duration_minutes",
                                   "away_duration_minutes"])
         flow, _ = self.flow(write=False)
@@ -642,7 +643,14 @@ class XorSettingsFlowTest(unittest.IsolatedAsyncioTestCase):
             "fan_level_3_percentage": 74, "boost_duration_minutes": 50,
             "away_duration_minutes": 45})
         saved = flow._save.call_args.args[0]
-        self.assertEqual((saved["fan_level_1_percentage"], saved["daily_time_sync"]), (50, True))
+        self.assertEqual((saved["fan_level_1_percentage"], saved["xor_daily_time_sync"]), (50, True))
+        self.assertNotIn("daily_time_sync", saved)  # the CRC16 option stays as it is
+
+    async def test_daily_clock_sync_is_off_until_chosen(self):
+        flow, _ = self.flow()
+        flow._config_entry.options["daily_time_sync"] = True  # saved for CRC16
+        schema = (await flow.async_step_general())["data_schema"].schema
+        self.assertIs({str(k): k for k in schema}["xor_daily_time_sync"].default(), False)
 
     async def test_imbalance_fields_show_the_unit_value(self):
         flow, co = self.flow()

@@ -44,6 +44,7 @@ from .const import (
     DEFAULT_DYNAMIC_BUS_ADDRESSES,
     DEFAULT_FILTER_INTERVAL_DAYS,
     CONF_DAILY_TIME_SYNC,
+    CONF_XOR_DAILY_TIME_SYNC,
     CONF_SHOW_FAN_LEVELS,
     DEFAULT_SHOW_FAN_LEVELS,
     DAILY_TIME_SYNC_HOUR,
@@ -66,7 +67,7 @@ from .xor_protocol import (
 )
 from .xor_responder import (
     ADDRESS as ADDRESS_07, CLOCK_RECORD, EWT_RECORD, SETTINGS_RECORD, XOR_WRITES, Watch07,
-    XorResponder, build as xor_build, check_write, clock_record, untick_record, write_frames,
+    XorResponder, check_write, clock_record, untick_record,
 )
 from .protocol import (
     MODE_REQUEST_VALUES,
@@ -140,6 +141,8 @@ ORIGINAL_PREFIX = "orig_"
 
 class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
     """Read bus frames continuously in a dedicated serial thread."""
+
+    _realcom_blocked = False  # the responder is silenced: the connection is REAL_COM
 
     def __init__(
         self, hass: HomeAssistant, config: dict[str, Any], entry_id: str
@@ -229,6 +232,15 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
             "sw_version": None if self.read_only else "BUS 1.7.1",
         }
 
+    @property
+    def daily_time_sync(self) -> bool:
+        """Whether the clock is written daily: on XOR only with its own opt-in."""
+        if self.read_only:
+            return self.xor_write_enabled and bool(
+                self._config.get(CONF_XOR_DAILY_TIME_SYNC, False)
+            )
+        return bool(self._config.get(CONF_DAILY_TIME_SYNC, DEFAULT_DAILY_TIME_SYNC))
+
     def ensure_writable(self) -> None:
         """Fail before any transmission or optimistic local mutation."""
         if self.read_only:
@@ -257,6 +269,8 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
                 **self._parser.diagnostics(),
                 "write_available": XOR_WRITE_AVAILABLE,
                 "write_enabled": self.xor_write_enabled,
+                "write_blocked_realcom": self.xor_write_enabled and self._uses_realcom(),
+                "daily_clock_sync": self.daily_time_sync,
                 "foreign_07": self._foreign_07,
                 "answers_07": self._answers_07(),
                 "responder": responder,
@@ -272,9 +286,7 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
             daemon=True,
         )
         self._thread.start()
-        if (not self.read_only or self.xor_write_enabled) and self._config.get(
-            CONF_DAILY_TIME_SYNC, DEFAULT_DAILY_TIME_SYNC
-        ) and str(
+        if self.daily_time_sync and str(
             self._config[CONF_SERIAL_PORT]
         ).startswith("socket://"):
             self._cancel_time_sync = async_track_time_change(
@@ -419,12 +431,28 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
                     self._serial = None
                     self._transport = None
 
+    def _uses_realcom(self) -> bool:
+        """Whether the current connection is REAL_COM: nothing is sent on it (XOR)."""
+        with self._serial_lock:
+            return self._transport is not None and bool(self._transport.realcom)
+
     def _on_xor_frame(self, frame: bytes) -> bool:
         """Reader thread, every valid XOR frame: answer 07 at once. True = our own echo."""
         now = monotonic()
         dest, _, kind = frame[:3]
+        # Checked for every frame, not only when enabling: each connection detects it anew.
+        realcom = self._uses_realcom()
         with self._responder_lock:
             responder = self._responder
+            if responder is not None and realcom != self._realcom_blocked:
+                self._realcom_blocked = realcom
+                if realcom:
+                    responder.leave("the converter uses REAL_COM")
+                    LOGGER.error(
+                        "The converter uses REAL_COM: Home Assistant does not answer the Novus "
+                        "bus at 07 and does not write. Set its transfer protocol to \"None\"; "
+                        "until then untick EWT-Klappe at the panel, or the unit shows fault 097"
+                    )
             if (
                 responder is not None
                 and responder.last_sent is not None
@@ -451,32 +479,37 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
                     "Another device answers the Novus bus at 07 (%s): Home Assistant stops "
                     "answering there and writing is blocked", frame.hex(" ")
                 )
-            if responder is None:
+            if responder is None or realcom:
                 self._watch07.observe(now, dest == ADDRESS_07 and kind == 0x01)
                 return False
             self._watch07.reset()
             responder.tick(now)
             reply = responder.feed(frame, now)
         if reply is not None:
-            self._write_reply(reply)
+            error = self._write_reply(reply)
+            if error:
+                LOGGER.warning("Unable to answer the Novus bus at 07: %s", error)
+            with self._responder_lock:
+                responder.sent(reply, monotonic(), error)
         return False
 
-    def _write_reply(self, frame: bytes) -> None:
-        """Reader thread: send a 07 reply on the open connection."""
+    def _write_reply(self, frame: bytes) -> str:
+        """Reader thread: send a 07 reply on the open connection; return why it failed, or ""."""
         if not XOR_WRITE_AVAILABLE:
-            return  # no responder exists then; the last gate before the port
+            return "read-only build"  # no responder exists then; the last gate before the port
         with self._serial_lock:
             serial_port, transport = self._serial, self._transport
             if serial_port is None:
-                return
-            if transport is not None and transport.realcom and 0xFA in frame:
-                # Refused before queueing (async_write_xor); never send FA through REAL_COM.
-                LOGGER.error("Not sending %s through REAL_COM (contains FA)", frame.hex(" "))
-                return
+                return "not connected"
+            if transport is not None and transport.realcom is not False:
+                return "the connection is REAL_COM or not identified yet"
             try:
-                serial_port.write(frame)
+                written = serial_port.write(frame)
             except (OSError, serial.SerialException) as err:
-                LOGGER.warning("Unable to answer the Novus bus at 07: %s", err)
+                return str(err) or type(err).__name__
+        if written != len(frame):
+            return f"only {written or 0} of {len(frame)} bytes sent"
+        return ""
 
     def _xor_write_guard(self) -> XorResponder:
         """Return the joined responder, or raise why HA cannot write now."""
@@ -485,6 +518,11 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
         if self._foreign_07:
             raise HomeAssistantError(
                 "Another device answers at 07 (EWT-Klappe); Home Assistant does not write"
+            )
+        if self._uses_realcom():
+            raise HomeAssistantError(
+                "The converter uses REAL_COM; Home Assistant does not write. "
+                "Set its transfer protocol to \"None\""
             )
         with self._responder_lock:
             responder = self._responder
@@ -513,7 +551,7 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
         """
         with self._responder_lock:
             joined = self._responder is not None and self._responder.joined
-        if not joined:
+        if not joined and not self._uses_realcom():
             raise HomeAssistantError(
                 "Home Assistant does not answer at 07 (EWT-Klappe not ticked, or write "
                 "access off): nothing to unregister"
@@ -539,15 +577,10 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
 
         `refresh` builds the data again at the grant (the clock); `expect` checks the
         panel copy instead of comparing it with the data (the filter reset bit is not kept).
+
+        If the caller is cancelled before the grant, the write is withdrawn and never sent.
+        The grant is handled under the same lock, so exactly one of the two wins.
         """
-        with self._serial_lock:
-            realcom = self._transport is not None and bool(self._transport.realcom)
-        frames = (
-            write_frames(record, byte, data) if byte is not None
-            else (write_frames(record, 1, b"\x00")[0], xor_build(0x01, 0x04, bytes((record,)) + data))
-        )
-        if realcom and any(0xFA in frame for frame in frames):
-            raise HomeAssistantError("This write contains FA, which REAL_COM cannot carry yet")
         offset = 0 if byte is None else byte - 1
         async with self._xor_write_lock:
             responder = self._xor_write_guard()
@@ -556,12 +589,16 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
                     job = responder.request_write(record, data, monotonic(), byte=byte, refresh=refresh)
                 except ValueError as err:
                     raise HomeAssistantError(str(err)) from err
-            while True:
-                await asyncio.sleep(0.05)
+            try:
+                while True:
+                    await asyncio.sleep(0.05)
+                    with self._responder_lock:
+                        responder.tick(monotonic())
+                        if job.done:
+                            break
+            finally:
                 with self._responder_lock:
-                    responder.tick(monotonic())
-                    if job.done:
-                        break
+                    responder.cancel(job)
             if job.state != "sent":
                 raise HomeAssistantError(f"The Novus did not take the write: {job.reason}")
             for _ in range(40):
@@ -578,16 +615,17 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
 
     def _answers_07(self) -> str:
         """Who answers 07 while Home Assistant does not (see Watch07); "us" while we do."""
+        realcom = self._uses_realcom()
         with self._responder_lock:
-            if self._responder is not None:
+            if self._responder is not None and not realcom:
                 return "us"
             return self._watch07.verdict(monotonic())
 
-    def xor_write_problems(self, german: bool, force: bool = False) -> list[str]:
-        """Return why writing via EWT-Klappe cannot be enabled now (empty: it can).
+    def xor_write_problems(self, german: bool) -> list[str]:
+        """Return why writing via EWT-Klappe cannot be enabled now (empty: no known obstacle).
 
-        `force` skips only the guess from the master's polls (another client of the same
-        converter is never seen); replies seen on the bus, faults and limits always count.
+        An empty list does not prove that 07 is free: another client of the same converter
+        is never seen, only guessed from the master's polls. The dialog says so.
         """
         problems = []
         if not self.xor_tft:
@@ -612,25 +650,23 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
                 else "Another device answers at 07 (an EWT damper installed?)."
             )
         answers = self._answers_07()
-        if not force and answers == "other":
+        if answers == "other":
             problems.append(
                 "07 wird bereits beantwortet, ohne die Prüfpausen des Keep-alive: vermutlich ein "
                 "anderes Home Assistant mit Schreibzugang oder das GUI-Werkzeug. Dort zuerst "
-                "ausschalten (oder \"Trotzdem einschalten\" wählen)." if german
+                "ausschalten." if german
                 else "07 is already answered without the keep-alive's check pauses: probably "
                 "another Home Assistant with write access or the GUI tool. Switch it off there "
-                "first (or choose \"Enable anyway\")."
+                "first."
             )
-        elif not force and answers in ("watching", "unclear"):
+        elif answers in ("watching", "unclear"):
             problems.append(
                 "Noch unklar, wer an 07 antwortet (Home Assistant beobachtet den Bus 30 s): "
-                "gleich noch einmal versuchen (oder \"Trotzdem einschalten\" wählen)." if german
+                "gleich noch einmal versuchen." if german
                 else "Not yet clear who answers at 07 (Home Assistant watches the bus for 30 s): "
-                "try again shortly (or choose \"Enable anyway\")."
+                "try again shortly."
             )
-        with self._serial_lock:
-            realcom = self._transport is not None and bool(self._transport.realcom)
-        if realcom:
+        if self._uses_realcom():
             problems.append(
                 "Der Konverter nutzt REAL_COM: Übertragungsprotokoll auf \"None\" stellen." if german
                 else "The converter uses REAL_COM: set its transfer protocol to \"None\"."
@@ -639,6 +675,7 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
 
     def xor_write_status(self, german: bool) -> str:
         """One line on the write access for the options dialog."""
+        realcom = self._uses_realcom()
         with self._responder_lock:
             responder = self._responder
             joined = responder is not None and responder.joined
@@ -647,7 +684,7 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
                 "Aktiv: Home Assistant antwortet an 07 und kann schreiben." if german
                 else "Active: Home Assistant answers at 07 and can write."
             )
-        if responder is not None:
+        if responder is not None and not realcom:
             return (
                 "Eingeschaltet, wartet auf die EWT-Klappe: am Bedienteil anhaken." if german
                 else "Enabled, waiting for EWT-Klappe: tick it at the panel."

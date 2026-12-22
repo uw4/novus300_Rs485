@@ -2,8 +2,13 @@
 
 Versionierung als Datum: `JAHR.MONAT.TAG`. English: [CHANGELOG.md](CHANGELOG.md)
 
-## Unveröffentlicht
+## 2026.12.22b1
 
+- **Ein abgebrochener XOR-Schreibvorgang wird nicht mehr gesendet:** Wird der Aufruf abgebrochen, bevor die Anlage das Schreiben freigibt, wird er zurückgezogen; eine noch folgende Freigabe bleibt unbeantwortet. Nach der Freigabe kann er noch hinausgehen.
+- **Fehlgeschlagenes Senden am XOR-Bus wird gemeldet:** Ein Schreibvorgang gilt erst als gesendet, wenn die Verbindung alle Bytes angenommen hat. Bei einem Fehler oder teilweisem Senden schlägt er fehl, auch wenn das Bedienteil zufällig den gewünschten Wert zeigt. Eine nicht gesendete Anfrage wird bei der nächsten Abfrage wiederholt.
+- **REAL_COM wird im Betrieb durchgesetzt:** Auch bei bereits eingeschaltetem Schreibzugang sendet Home Assistant über eine REAL_COM-Verbindung nichts: keine Antwort an `07`, kein Schreiben. Jede Verbindung wird neu geprüft. Ein Fehler steht im Protokoll; mit angehakter EWT-Klappe und ohne Keep-alive folgt Fehler 097.
+- **Tägliche Uhrzeitsynchronisation am XOR-Bus ist eine eigene Option, standardmäßig aus:** „Uhrzeit der Anlage täglich stellen (schreibt automatisch)“. Die CRC16-Option „Uhrzeit täglich synchronisieren“ wirkt bei XOR nicht mehr; **bestehende XOR-Anlagen müssen die neue Option einschalten**, um die tägliche Synchronisation zu behalten.
+- **„Trotzdem einschalten (07-Prüfung)“ entfällt.** Der Dialog beginnt jetzt mit den Risiken (Fehler 097, Stromausfall, `07` muss frei sein) und sagt, dass die Prüfung nicht beweisen kann, dass `07` frei ist.
 - **Nur lesende XOR-Versionen:** Mit `XOR_WRITE_AVAILABLE = False` in `const.py` wird am XOR-Bus nie etwas gesendet: keine Antwort an `07`, kein Schreiben, keine Uhrzeitsynchronisation. Ein gespeicherter Schreibzugang wird ignoriert, der Dialog ausgeblendet. Die Diagnose zeigt `write_available`. Die normale Version behält `True` und verhält sich wie bisher. Das CRC16-Profil ist nicht betroffen.
 - **Neuer Test, dass nichts gesendet wird:** Die echte Leseschleife läuft über eine künstliche `07`-Sitzung und alle Mitschnitte, bei ausgeschaltetem Schreibzugang, mit LED- oder unbekanntem Bedienteil und in einer nur lesenden Version; jeder Schreibaufruf wird in denselben Fällen abgelehnt. Ein Kontrolllauf mit Schreibzugang zeigt, dass der Test eine Antwort bemerken würde.
 - **Mitschnitte in Git und CI:** fünf anonymisierte Ausschnitte einer TFT-Anlage in `tests/fixtures/xor` (Modi und Neustart, Fehler 97, ein an `07` freigegebener Schreibzugriff, Froststopp, REAL_COM), erstellt mit `tools/export_xor_fixture.py`. Ein neuer Workflow führt alle Tests damit aus; private Mitschnitte werden zusätzlich abgespielt, wo vorhanden, leere Dateien ignoriert.
