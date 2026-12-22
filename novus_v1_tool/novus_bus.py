@@ -955,7 +955,9 @@ def parse_addrs(ap: argparse.ArgumentParser, text: str) -> list[int]:
     return addrs
 
 
-RECONNECT_SILENCE_S = 5.0
+# No byte for this long: reconnect. A powered unit is quiet for 5.0 s at most (from switching on in
+# standby to its device scan); the integration uses the same limit (XOR_SILENCE_RECONNECT).
+RECONNECT_SILENCE_S = 6.0
 FANS_LOST_S = 10  # fan-module watchdog: seconds without a poll to 04/05 while the unit is on  # no byte for this long: reconnect (the bus is never quiet this long while powered)
 
 
@@ -964,7 +966,8 @@ class BusLink:
 
     A converter restart (it lost power with the unit on 21.12.2026) leaves open connections dead without
     any notice: no error, no close, just no data. While the unit is powered the bus is never quiet for
-    more than about 1 s (standby: poll 02 + clock once a second; start-up wait: poll 07 once a second).
+    more than about 1 s (standby: poll 02 + clock once a second; start-up wait: poll 07 once a second),
+    except for 5.0 s between switching on in standby and the device scan.
     So after `silence_s` seconds without a byte the connection is closed and opened again. If the bus
     really is silent (mains off), the new connection is silent too and the cycle repeats harmlessly."""
 

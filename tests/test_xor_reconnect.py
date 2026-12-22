@@ -190,6 +190,12 @@ class RecordedPauseTest(unittest.TestCase):
         self.assertGreater(longest, 5.0)
         self.assertGreater(XOR_SILENCE_RECONNECT, longest + 0.5)
 
+    def test_the_keep_alive_uses_the_same_limit(self):
+        import tests.test_xor_responder  # noqa: F401 - adds novus_v1_tool to the path
+        from novus_bus import RECONNECT_SILENCE_S
+
+        self.assertEqual(RECONNECT_SILENCE_S, XOR_SILENCE_RECONNECT)
+
 
 if __name__ == "__main__":
     unittest.main()

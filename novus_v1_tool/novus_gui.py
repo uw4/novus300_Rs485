@@ -180,7 +180,7 @@ class Engine:
             return
         try:
             with rawlog, pages:
-                link = BusLink(host, port, self.event)  # reconnects after 5 s without data (converter restart)
+                link = BusLink(host, port, self.event)  # reconnects after 6 s without data (converter restart)
                 addrs = [accessory] if accessory else []
                 self._last_stats, self.rates, self.acc_busy = {}, {}, False
                 panel = accessory == PANEL

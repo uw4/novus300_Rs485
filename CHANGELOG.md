@@ -5,7 +5,7 @@ Date-based versioning: `YEAR.MONTH.DAY`. Deutsch: [CHANGELOG.de.md](CHANGELOG.de
 ## 2026.12.22b3
 
 - **XOR over the network: reconnect after 6 s without bus data.** A converter that restarts, e.g. together with the unit's mains, can leave the open connection dead without any notice. Home Assistant then showed no new values and never answered `07` again until it was restarted. A powered unit is quiet for 5.0 s at most in all recordings (from switching on in standby to its device scan). While the mains is off, it keeps retrying and logs only the first and every 10th attempt. Diagnostics show `silence_reconnects`. USB adapters and the CRC16 profile are unchanged.
-- **XOR tool:** the keep-alive, the GUI and `novus_bus.py` reconnect after 5 s without data; the GUI can take the place of the TFT panel (`02`) for a test and warns when the fan modules are no longer polled. Copy `novus_keepalive.py` and `novus_bus.py` to the keep-alive's device again and restart its service.
+- **XOR tool:** the keep-alive, the GUI and `novus_bus.py` reconnect after 6 s without data, too; the GUI can take the place of the TFT panel (`02`) for a test and warns when the fan modules are no longer polled. Copy `novus_keepalive.py` and `novus_bus.py` to the keep-alive's device again and restart its service.
 
 ## 2026.12.22b2
 

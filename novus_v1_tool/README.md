@@ -54,7 +54,7 @@ After an update of `novus_keepalive.py` or `novus_bus.py`, copy both again and r
 
 ### Reconnect after a converter restart
 
-The converter can restart with the unit's mains (21.12.2026). Open connections then stay dead without any notice, and a keep-alive on such a connection never answers `07` again: after the power cut the unit hung in start-up until the keep-alive was restarted by hand. The keep-alive, the GUI and `novus_bus.py` therefore reconnect when no byte arrived for 5 s (keep-alive: `--silence`, 0 = never). While the unit is powered the bus is never quiet that long; while the mains is off they keep reconnecting quietly (logged every 10th time).
+The converter can restart with the unit's mains (21.12.2026). Open connections then stay dead without any notice, and a keep-alive on such a connection never answers `07` again: after the power cut the unit hung in start-up until the keep-alive was restarted by hand. The keep-alive, the GUI and `novus_bus.py` therefore reconnect when no byte arrived for 6 s (keep-alive: `--silence`, 0 = never). While the unit is powered the bus is never quiet that long (5.0 s at most, from switching on in standby to the device scan); while the mains is off they keep reconnecting quietly (logged every 10th time).
 
 ## Test drive as the panel (`02`) – done 21.12.2026
 
