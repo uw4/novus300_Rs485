@@ -244,7 +244,7 @@ class RealComTest(unittest.IsolatedAsyncioTestCase):
         with ExitStack() as stack:
             stack.enter_context(patch(f"{MODULE}.coordinator.monotonic", lambda: clock.t))
             stack.enter_context(
-                patch(f"{MODULE}.coordinator.serial.serial_for_url", side_effect=ports)
+                patch(f"{MODULE}.coordinator.NetworkPort", side_effect=ports)
             )
             stack.enter_context(patch.object(co._stop_event, "wait"))  # 5 s between connections
             co._read_serial()

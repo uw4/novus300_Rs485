@@ -114,7 +114,7 @@ class Port:
 
 
 class SilenceTest(unittest.TestCase):
-    def run_loop(self, config, make_items, seconds, serial_name="serial_for_url"):
+    def run_loop(self, config, make_items, seconds, opener="NetworkPort"):
         """Run the read loop; make_items(n) gives the n-th connection's items or an exception."""
         co = make({**config})
         clock, opened, waits = SimpleNamespace(t=0.0), [], []
@@ -135,7 +135,7 @@ class SilenceTest(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(patch(f"{MODULE}.coordinator.monotonic", lambda: clock.t))
             stack.enter_context(
-                patch(f"{MODULE}.coordinator.serial.{serial_name}", side_effect=open_port)
+                patch(f"{MODULE}.coordinator.{opener}", side_effect=open_port)
             )
             stack.enter_context(patch.object(co._stop_event, "wait", wait))
             co._read_serial()
@@ -173,8 +173,8 @@ class SilenceTest(unittest.TestCase):
 
     def test_crc16_and_usb_never_reconnect_for_silence(self):
         for config, name in (
-            ({"hardware_profile": "crc16"}, "serial_for_url"),
-            ({**WRITING, "serial_port": "/dev/ttyUSB0", "baudrate": 9600}, "Serial"),
+            ({"hardware_profile": "crc16"}, "serial.serial_for_url"),
+            ({**WRITING, "serial_port": "/dev/ttyUSB0", "baudrate": 9600}, "serial.Serial"),
         ):
             with self.subTest(config):
                 _, opened, _ = self.run_loop(config, lambda n: [(0.1, POLL07)], 100, name)

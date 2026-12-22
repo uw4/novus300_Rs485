@@ -804,11 +804,11 @@ class ReadOnlyProfileTest(unittest.IsolatedAsyncioTestCase):
 
         serial_port.read.side_effect = read
         with patch(
-            "custom_components.novus300bus.coordinator.serial.serial_for_url",
+            "custom_components.novus300bus.coordinator.NetworkPort",
             return_value=serial_port,
         ) as connect:
             co._read_serial()
-        connect.assert_called_once_with("socket://test:502", timeout=1)
+        connect.assert_called_once_with("socket://test:502")
         serial_port.write.assert_not_called()
         result = await async_get_config_entry_diagnostics(
             Mock(), SimpleNamespace(data={}, options={}, runtime_data=co)

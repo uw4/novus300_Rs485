@@ -2,6 +2,10 @@
 
 Versionierung als Datum: `JAHR.MONAT.TAG`. English: [CHANGELOG.md](CHANGELOG.md)
 
+## 2026.12.22b4
+
+- **XOR über das Netzwerk: schnellere Antworten an `07`.** Die Verbindung wurde Byte für Byte gelesen; dadurch kamen Antworten zu spät, während Home Assistant beschäftigt war: An einer TFT-Anlage blieb etwa eine Abfrage pro 50 s unbeantwortet und wurde eine Sekunde später wiederholt (Fehler 097 braucht 11 in Folge). XOR-Anlagen nutzen jetzt eine eigene Verbindung, die alles Angekommene auf einmal liest und ohne Verzögerung sendet. Gemessen an einer simulierten Anlage mit Lastspitzen von 30 ms: vorher dauerten 7 % der Antworten über 15 ms, nachher keine. Das CRC16-Profil und USB-Adapter nutzen weiterhin pyserial.
+
 ## 2026.12.22b3
 
 - **XOR über das Netzwerk: neu verbinden nach 6 s ohne Busdaten.** Startet der Konverter neu, z. B. zusammen mit der Netzspannung der Anlage, kann die offene Verbindung ohne jeden Hinweis tot bleiben. Home Assistant zeigte dann keine neuen Werte mehr und antwortete bis zu seinem Neustart nicht mehr an `07`. Eine eingeschaltete Anlage ist in allen Mitschnitten höchstens 5,0 s still (vom Einschalten aus dem Standby bis zur Gerätesuche). Bei ausgeschalteter Netzspannung wird weiter versucht und nur der erste und jeder 10. Versuch protokolliert. Die Diagnose zeigt `silence_reconnects`. USB-Adapter und das CRC16-Profil sind unverändert.

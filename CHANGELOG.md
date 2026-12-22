@@ -2,6 +2,10 @@
 
 Date-based versioning: `YEAR.MONTH.DAY`. Deutsch: [CHANGELOG.de.md](CHANGELOG.de.md)
 
+## 2026.12.22b4
+
+- **XOR over the network: quicker replies at `07`.** The connection was read one byte per call, which made replies late while Home Assistant was busy: on a TFT unit about one poll per 50 s went unanswered and was repeated a second later (fault 097 needs 11 in a row). XOR units now use their own connection that takes everything that has arrived in one call and sends without delay. Measured against a simulated unit with load peaks of 30 ms: 7 % of the replies took over 15 ms before, none after. The CRC16 profile and USB adapters still use pyserial.
+
 ## 2026.12.22b3
 
 - **XOR over the network: reconnect after 6 s without bus data.** A converter that restarts, e.g. together with the unit's mains, can leave the open connection dead without any notice. Home Assistant then showed no new values and never answered `07` again until it was restarted. A powered unit is quiet for 5.0 s at most in all recordings (from switching on in standby to its device scan). While the mains is off, it keeps retrying and logs only the first and every 10th attempt. Diagnostics show `silence_reconnects`. USB adapters and the CRC16 profile are unchanged.

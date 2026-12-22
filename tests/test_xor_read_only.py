@@ -90,7 +90,7 @@ def run(config, items, available=True):
         stack.enter_context(patch(f"{MODULE}.coordinator.XOR_WRITE_AVAILABLE", available))
         stack.enter_context(patch(f"{MODULE}.coordinator.monotonic", lambda: port.now))
         stack.enter_context(
-            patch(f"{MODULE}.coordinator.serial.serial_for_url", return_value=port)
+            patch(f"{MODULE}.coordinator.NetworkPort", return_value=port)
         )
         co._read_serial()
     return co, port

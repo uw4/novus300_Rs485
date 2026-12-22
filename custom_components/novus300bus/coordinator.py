@@ -90,6 +90,7 @@ from .protocol import (
     build_time_frame,
     bypass_is_present,
 )
+from .network_port import NetworkPort
 from .realcom import TransportDecoder
 
 LOGGER = logging.getLogger(__name__)
@@ -164,7 +165,7 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
                 CONF_DYNAMIC_BUS_ADDRESSES, DEFAULT_DYNAMIC_BUS_ADDRESSES
             )
         )
-        self._serial: serial.Serial | None = None
+        self._serial: serial.Serial | NetworkPort | None = None
         self._serial_lock = threading.Lock()
         # XOR: the EWT-Klappe at 07, answered from the reader thread (only with writing enabled).
         self._responder = XorResponder() if self.xor_write_enabled else None
@@ -398,7 +399,10 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
             try:
                 port = self._config[CONF_SERIAL_PORT]
                 if port.startswith("socket://"):
-                    serial_port = serial.serial_for_url(port, timeout=1)
+                    serial_port = (
+                        NetworkPort(port) if self.read_only  # XOR: quick replies at 07
+                        else serial.serial_for_url(port, timeout=1)
+                    )
                 else:
                     serial_port = serial.Serial(
                         port,
