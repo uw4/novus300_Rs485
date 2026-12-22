@@ -394,7 +394,19 @@ class Session:
     """The bus logic, shared by live mode and --replay."""
 
     def __init__(self, addrs: list[int], send: bool, event, pages_out=None, ack_only: bool = False,
-                 poll_reply: bytes | None = None, resume: bool = False) -> None:
+                 poll_reply: bytes | None = None, resume: bool = False, panel: bool = False) -> None:
+        # Panel role: answer as 02 in place of the original TFT panel (unplugged). States:
+        #   "listen"  first make sure nobody else answers 02: 2 polls to 02 must go unanswered;
+        #   "active"  we are the panel: answer polls, ack pages, write record 00 as the panel does;
+        #   "silent"  another device answered at 02: never send again until panel_take_over().
+        self.panel = panel
+        self.panel_state = ("active" if resume else "listen") if panel else None
+        self.panel_unanswered = 0  # polls to 02 that nobody answered while we were listening
+        self.p02_poll_t: float | None = None  # a poll to 02 whose answer (from anyone) is still awaited
+        self.p02_missed = 0  # polls to 02 that nobody answered (any role, e.g. listen-only with the panel unplugged)
+        self.p02_last_miss: float | None = None
+        self.echo: dict | None = None  # panel: record 00 write-back due, see panel_page00()
+        self.own00_t = -1e9  # panel: when our last record 00 went out (the master's copy of it is not echoed)
         self.resume = resume  # accessory already ticked (host restart): answer polls without waiting for pages
         self.pause_until = 0.0  # test: answer nothing (polls, pages, grants) until this time (ms)
         self.pause_missed = 0
@@ -454,6 +466,8 @@ class Session:
         address, as the fan slave does (01 02 04 28 05). States: pending -> requested -> sent, or failed."""
         if writer not in self.mine or not 1 <= len(data) <= 16:
             raise ValueError("writer must be one of our addresses and data 1-16 bytes")
+        if self.panel and data_page == 0x00:
+            self.echo = None
         job = dict(state="pending", writer=writer, req_page=req_page, dest=dest,
                    data_page=data_page, data=bytes(data), t=now)
         if queue:
@@ -525,14 +539,31 @@ class Session:
             self.silent_seconds += 1
             if self.silent_seconds == 3:
                 self.event("bus silent for 3 s (unit switched off at the mains?)")
-        # Fan modules 04/05 are polled ~20x/s while the unit runs or starts. None for 10 s
-        # while the clock broadcast still arrives and says it is not in standby = the 093
-        # hang seen on 2026-12-15. Without clock frames the bus is dead (mains off): no warning.
+        # Fan-module watchdog. 04/05 are polled ~20x/s while the unit runs or starts. None for 10 s
+        # while the clock broadcast still arrives and says it is not in standby = the master has
+        # stopped serving the bus: the 093 start-up hang (2026-12-15), or a registered device that
+        # stayed silent ~10 s (02 paused 15 s on 2026-12-21: fault 92, clock frames only). The fans
+        # then keep their last level, uncontrolled, until a mains cycle. Without clock frames the
+        # bus is dead (mains off): no warning.
+        # A dead bus (mains off) keeps an alarm until 04/05 are polled again (or standby).
         stuck = not fan_new and clock_new and self.state is not None and self.state[0] != 8
+        dead = not fan_new and not clock_new
+        if dead:
+            return
+        if not stuck and self.quiet_seconds >= FANS_LOST_S:
+            self.event(f"fan modules 04/05 polled again after {self.quiet_seconds} s" if fan_new else
+                       "fan-module watchdog cleared: unit in standby (04/05 not polled in standby)")
         self.quiet_seconds = self.quiet_seconds + 1 if stuck else 0
-        if self.quiet_seconds == 10:
-            self.event("WARNING: fan modules 04/05 not polled for 10 s although the unit is not in "
-                       "standby - master start-up may be stuck (error 093). Stop, mains reset, dry-run check.")
+        if self.quiet_seconds == FANS_LOST_S:
+            self.event(f"WARNING: fan modules 04/05 not polled for {FANS_LOST_S} s although the unit is not in "
+                       "standby - the master no longer controls the fans (they keep the last level). "
+                       f"Fault {fault_text(self.fault)}. Mains cycle needed, with every registered device "
+                       "answering at start-up; then dry-run check.")
+
+    @property
+    def fans_lost(self) -> bool:
+        """Watchdog: the master has stopped polling the fan modules while the unit is on."""
+        return self.quiet_seconds >= FANS_LOST_S
 
     def log_page(self, now: float, dest: int, page: int, data: bytes, note: str = "") -> None:
         if self.pages_out:
@@ -553,6 +584,7 @@ class Session:
             dest, _, kind = frame[:3]
             payload = frame[3:-1]
             self.stats[f"{dest:02x}:{kind:02x}"] += 1
+            self.watch_02(frame, now)
             if self.frame_hook:
                 self.frame_hook(frame, now)
             if self.probe and self.probe.active:
@@ -645,6 +677,63 @@ class Session:
             self.event(f"page {page:02x} to {dest:02x} changed: {diff}")
             self.log_page(now, dest, page, data, "  # changed")
 
+    def watch_02(self, frame: bytes, now: float) -> None:
+        """Who answers polls to 02? A reply to 01 from 02 that we received is not ours: the converter does
+        not echo our own frames. In the panel role that means another panel is on the bus."""
+        dest, _, kind = frame[:3]
+        foreign = dest == 0x01 and kind in (0x02, 0x04) and (kind == 0x04 and self.granted == 0x02
+                                                            or kind == 0x02 and frame[3] & 0x07 == 0x02)
+        if self.p02_poll_t is not None:
+            answered_by_us = self.panel_state == "active" and self.send_ok
+            if not foreign and not answered_by_us:
+                self.p02_missed += 1
+                gap = None if self.p02_last_miss is None else now - self.p02_last_miss
+                self.p02_last_miss = now
+                if self.p02_missed <= 20 or self.p02_missed % 50 == 0:
+                    self.event(f"poll 02 not answered by anyone (#{self.p02_missed}"
+                               + (f", {gap / 1000:.2f} s after the last one)" if gap is not None else ")"))
+                if self.panel_state == "listen":
+                    self.panel_unanswered += 1
+                    if self.panel_unanswered >= 2:
+                        self.panel_state = "active"
+                        self.event("PANEL 02: two polls to 02 went unanswered - we are the panel now")
+            self.p02_poll_t = None
+        if dest == 0x02 and kind == 0x01:
+            self.p02_poll_t = now
+        if foreign and self.panel and self.panel_state != "silent":
+            self.panel_state = "silent"
+            if self.write_job and self.write_job["state"] in ("pending", "requested"):
+                self.write_job.update(state="failed", t=now)
+            self.echo = None
+            self.event(f"PANEL 02: ANOTHER DEVICE ANSWERS AT 02 ({frame.hex(' ')}) - we stay silent. Unplug the "
+                       "original panel (mains off) before answering as 02 again.")
+
+    @property
+    def send_ok(self) -> bool:
+        """Our replies really go out (the GUI sets send_enabled; replays and dry runs do not send)."""
+        return getattr(self, "send_enabled", self.send)
+
+    def panel_take_over(self) -> None:
+        """Answer as 02 again after a foreign answer (the user unplugged the original panel)."""
+        if self.panel:
+            self.panel_state, self.panel_unanswered = "listen", 0
+            self.event("PANEL 02: listening again; answering after 2 unanswered polls to 02")
+
+    def panel_page00(self, old: bytes | None, data: bytes, now: float) -> None:
+        """The panel writes record 00 back by itself (seen on the unit): a clock setting (byte 1 = 01) after
+        about 1 s, byte for byte; a mode 1-6 that someone else set while running after 1-3 s, with the
+        bus time. Copies of our own writes are not echoed."""
+        if now - self.own00_t < 5000:
+            return
+        before = old[8] if old is not None else (self.state[0] if self.state else None)  # else the clock's mode
+        if data[0] == 0x01:
+            self.echo = dict(due=now + 1100, data=bytes(data), what="clock setting")
+        elif before is not None and data[8] != before and data[9] == 1 and 1 <= data[8] <= 6:
+            self.echo = dict(due=now + 1500, mode=data[8], what=f"mode {data[8]} set by another device")
+        else:
+            return
+        self.event(f"PANEL 02: will write record 00 back ({self.echo['what']}), as the original panel does")
+
     def arm_03(self, payload: bytes | None) -> None:
         """Test: answer 03 with `payload` (e.g. 03 01 00) from its next (scan) poll on. Once answered,
         03 is registered with the master and must keep answering until the next mains reset."""
@@ -690,6 +779,16 @@ class Session:
                 return None
             self.event(f"PAUSE ended: {self.pause_missed} polls to us not answered; answering again")
             self.pause_until = 0.0
+        if self.panel and self.panel_state != "active":
+            return None  # listening first, or another panel answers 02
+        if self.panel and kind == 0x04 and frame[3] == 0x00 and len(frame) == 21:
+            self.panel_page00(self.tracker.pages.get(dest, {}).get(0x00), frame[4:-1], now)
+        echo = self.echo
+        if (self.panel and kind == 0x01 and echo and now >= echo["due"] and self.clock_payload is not None
+                and not (self.write_job and self.write_job["state"] in ("pending", "requested"))):
+            self.echo = None
+            data = echo.get("data") or mode_record(self.clock_payload, echo["mode"])
+            self.request_write(dest, 0x00, 0x01, 0x00, data, now)
         if kind == 0x01 and self.ack_only and self.poll_reply is None:
             if n <= 6 or n % 50 == 0:
                 self.event(f"poll {d} #{n}: NOT answered (--ack-only)")
@@ -759,6 +858,8 @@ class Session:
             if frame[3:5] == bytes((job["req_page"], 0x10)):
                 data_frame = build(job["dest"], 0x04, bytes((job["data_page"],)) + job["data"])
                 job.update(state="sent", t=now)
+                if job["data_page"] == 0x00 and len(job["data"]) == 16:
+                    self.own00_t = now
                 self.event(f"WRITE: grant {frame.hex(' ')} -> data {data_frame.hex(' ')}")
                 if job.get("tick") and not self.resume:
                     self.resume = True  # EWT now ticked: we are the accessory, answer its polls
@@ -854,6 +955,104 @@ def parse_addrs(ap: argparse.ArgumentParser, text: str) -> list[int]:
     return addrs
 
 
+RECONNECT_SILENCE_S = 5.0
+FANS_LOST_S = 10  # fan-module watchdog: seconds without a poll to 04/05 while the unit is on  # no byte for this long: reconnect (the bus is never quiet this long while powered)
+
+
+class BusLink:
+    """TCP connection to the converter that reconnects by itself.
+
+    A converter restart (it lost power with the unit on 21.12.2026) leaves open connections dead without
+    any notice: no error, no close, just no data. While the unit is powered the bus is never quiet for
+    more than about 1 s (standby: poll 02 + clock once a second; start-up wait: poll 07 once a second).
+    So after `silence_s` seconds without a byte the connection is closed and opened again. If the bus
+    really is silent (mains off), the new connection is silent too and the cycle repeats harmlessly."""
+
+    def __init__(self, host: str, port: int, event, silence_s: float = RECONNECT_SILENCE_S,
+                 retry_s: float = 2.0) -> None:
+        self.host, self.port, self.event = host, port, event
+        self.silence_s, self.retry_s = silence_s, retry_s
+        self.sock: socket.socket | None = None
+        self.next_try = 0.0
+        self.last_rx = 0.0
+        self.connects = 0
+        self.quiet = 0  # reconnects in a row without data (mains off): logged sparingly
+
+    def _log(self, text: str) -> None:
+        if self.quiet <= 1 or self.quiet % 10 == 0:
+            self.event(text + (f" ({self.quiet} times in a row without data)" if self.quiet > 1 else ""))
+
+    def _connect(self) -> None:
+        now = time.monotonic()
+        if now < self.next_try:
+            return
+        try:
+            sock = socket.create_connection((self.host, self.port), timeout=5)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError as e:
+            self.next_try = now + self.retry_s
+            self._log(f"connection error: {e}; retrying")
+            return
+        self.sock, self.last_rx = sock, time.monotonic()
+        self.connects += 1
+        if self.connects > 1:
+            self._log(f"reconnected to {self.host}:{self.port}")
+
+    def drop(self, why: str) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+            self._log(why)
+        self.next_try = time.monotonic() + (0 if self.quiet <= 1 else self.retry_s)  # the first time at once
+
+    def recv(self, timeout: float = 0.2) -> bytes | None:
+        """Bytes from the bus, or None if none arrived within `timeout` (connecting again if needed)."""
+        if self.sock is None:
+            self._connect()
+            if self.sock is None:
+                time.sleep(min(timeout, max(0.0, self.next_try - time.monotonic())))
+                return None
+        self.sock.settimeout(timeout)
+        try:
+            data = self.sock.recv(4096)
+        except socket.timeout:
+            if self.silence_s and time.monotonic() - self.last_rx > self.silence_s:
+                self.quiet += 1
+                self.drop(f"no data for {self.silence_s:g} s - reconnecting (converter restarted, or mains off)")
+            return None
+        except OSError as e:
+            self.quiet += 1
+            self.drop(f"connection error: {e} - reconnecting")
+            return None
+        if not data:
+            self.quiet += 1
+            self.drop("connection closed by the converter - reconnecting")
+            return None
+        if self.quiet:
+            self.event(f"bus data again after {self.quiet} reconnect(s)")
+        self.quiet, self.last_rx = 0, time.monotonic()
+        return data
+
+    def sendall(self, data: bytes) -> bool:
+        """Send if connected; a failed send drops the connection (the next recv reconnects)."""
+        if self.sock is None:
+            return False
+        try:
+            self.sock.sendall(data)
+            return True
+        except OSError as e:
+            self.drop(f"send failed: {e} - reconnecting")
+            return False
+
+    def close(self) -> None:
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+
 CAPTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "captures")
 
 
@@ -915,9 +1114,7 @@ def live(args, addrs: list[int]) -> None:
 
     args.out = out_path(args.out)
     rawlog, ev, pages = open_outputs(args.out)
-    with socket.create_connection((args.host, args.port), timeout=5) as sock, rawlog, ev, pages:
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        sock.settimeout(0.2)
+    with rawlog, ev, pages:
 
         def event(text: str) -> None:
             line = f"{now_ms():10.1f} ms  {text}"
@@ -925,12 +1122,13 @@ def live(args, addrs: list[int]) -> None:
             ev.write(line + "\n")
             ev.flush()
 
+        link = BusLink(args.host, args.port, event)
         session = Session(addrs, args.send, event, pages, args.ack_only, args.poll_reply_bytes, args.resume)
         mode_extra = ""
         if args.ack_only:
             mode_extra = (f", ACK-ONLY + poll reply {session.mine[addrs[0]].hex(' ')}" if args.poll_reply_bytes
                           else ", ACK-ONLY (page acks only, polls never answered)")
-        event(f"connected as {me}, mode {'SEND' if args.send else 'DRY RUN (nothing is sent)'}{mode_extra}; "
+        event(f"{args.host}:{args.port} as {me}, mode {'SEND' if args.send else 'DRY RUN (nothing is sent)'}{mode_extra}; "
               f"do standby -> on at the panel now")
         last_status = 0.0
         first = True
@@ -939,14 +1137,10 @@ def live(args, addrs: list[int]) -> None:
                 last_status = now_ms()
                 session.tick(last_status, True)
                 rawlog.flush()
-            try:
-                data = sock.recv(4096)
-            except socket.timeout:
+            data = link.recv()
+            if data is None:
                 continue
             t_rx = now_ms()
-            if not data:
-                event("connection closed by the converter")
-                break
             rawlog.write(RECORD.pack(t_rx / 1000, len(data)) + data)
             if first:
                 first = False
@@ -955,13 +1149,14 @@ def live(args, addrs: list[int]) -> None:
                     return
             for reply, label in session.feed(data, t_rx, now_ms()):
                 if args.send:
-                    sock.sendall(reply)
+                    link.sendall(reply)
                 session.reaction_ms.append(now_ms() - t_rx)
                 if label:
                     event(("" if args.send else "would send: ") + label
                           + f"  (host reaction {session.reaction_ms[-1]:.2f} ms)")
             pages.flush()
 
+        link.close()
         event(f"stopping; no more replies from {me}")
         session.summary()
         joined = [f"{a:02x}" for a in addrs if session.polls_of(a) > 3]

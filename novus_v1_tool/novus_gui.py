@@ -15,6 +15,10 @@ What it does:
   - optional accessory, one of 07 (EWT-Klappe) or 06 (Heizregister, test): page acks and poll reply
     (07 01 00 / 06 01 00), answered only after the master has sent pages to it in this session
     (tick it in Setup) or with Resume;
+  - or the panel role 02 in place of the original TFT panel (unplug it with the mains off first): it
+    listens until 2 polls to 02 went unanswered, then answers polls (02 10), acks every page and writes
+    record 00 as the panel does (modes, standby, on from standby; echo of clock settings and of modes set
+    by others). If another device answers at 02 it falls silent at once;
   - one write at a time from that address: request page in its own numbering (07 = record + 60,
     06 = record + 70) in the poll reply, on the grant send the 16 bytes to the master 01 as page = record.
 
@@ -32,7 +36,6 @@ from __future__ import annotations
 
 import collections
 import os
-import socket
 import sys
 import threading
 import time
@@ -48,8 +51,15 @@ def dbg(el):
     return el
 
 
-from novus_bus import (ACCESSORIES, MODES, RECORD, Session, build, fault_text, mask_addresses, mode_fan_record, mode_record,
+from novus_bus import (ACCESSORIES, MODES, RECORD, BusLink, Session, build, fault_text, mask_addresses, mode_fan_record, mode_record,
                        out_path, own_page, request_flag, untick_record)
+
+PANEL = 0x02  # panel role: this tool answers as the TFT panel (original unplugged)
+
+
+def role_name(addr: int) -> str:
+    return "panel" if addr == PANEL else ACCESSORIES[addr].name
+
 
 # page -> record: record = (page + K[dest]) & 0xff
 RECORD_OFFSET = {0x01: 0x00, 0x02: 0x00, 0x03: 0xA0, 0x07: 0xA0, 0x06: 0x90, 0x05: 0x80, 0x04: 0x20}
@@ -169,18 +179,18 @@ class Engine:
             self.event(f"cannot open log files: {e}")
             return
         try:
-            with socket.create_connection((host, port), timeout=5) as sock, rawlog, pages:
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                sock.settimeout(0.2)
+            with rawlog, pages:
+                link = BusLink(host, port, self.event)  # reconnects after 5 s without data (converter restart)
                 addrs = [accessory] if accessory else []
                 self._last_stats, self.rates, self.acc_busy = {}, {}, False
-                self.session = Session(addrs, False, self.event, pages, ack_only=bool(accessory),
-                                       poll_reply=poll_reply if accessory else None,
-                                       resume=bool(accessory) and self.resume)
+                panel = accessory == PANEL
+                self.session = Session(addrs, False, self.event, pages, ack_only=bool(accessory) and not panel,
+                                       poll_reply=poll_reply if accessory and not panel else None,
+                                       resume=bool(accessory) and self.resume, panel=panel)
                 self.session.frame_hook = self.on_frame
                 self.connected = True
-                self.event(f"connected to {host}:{port}, accessory "
-                           f"{f'{accessory:02x}, reply ' + poll_reply.hex(' ') if accessory and poll_reply else 'off'}"
+                self.event(f"{host}:{port}, accessory "
+                           f"{'02 = PANEL ROLE' if panel else f'{accessory:02x}, reply ' + poll_reply.hex(' ') if accessory and poll_reply else 'off'}"
                            f"{', RESUME (answering polls at once)' if accessory and self.resume else ''}, "
                            f"logging to {out}.*")
                 last_tick = 0.0
@@ -190,28 +200,25 @@ class Engine:
                         self.session.tick(last_tick, False)
                         self._rates()
                         rawlog.flush()
+                    self.session.send_enabled = self.send
                     probe = self.session.probe
                     probing = bool(probe and probe.active)
                     if probing and not self.send:
                         probe.finish("Send switched off")
                     elif probing and (frame := probe.due(self.now_ms())):
-                        sock.sendall(frame)
-                    sock.settimeout(0.005 if probing else 0.2)
-                    try:
-                        data = sock.recv(4096)
-                    except socket.timeout:
+                        link.sendall(frame)
+                    data = link.recv(0.005 if probing else 0.2)
+                    if data is None:
                         continue
                     t_rx = self.now_ms()
-                    if not data:
-                        self.event("connection closed by the converter")
-                        break
                     rawlog.write(RECORD.pack(t_rx / 1000, len(data)) + data)
                     for reply, label in self.session.feed(data, t_rx, self.now_ms()):
                         if self.send:
-                            sock.sendall(reply)
+                            link.sendall(reply)
                         if label:
                             self.event(("" if self.send else "would send: ") + label)
                     pages.flush()
+                link.close()
         except OSError as e:
             self.event(f"connection error: {e}")
         finally:
@@ -250,10 +257,12 @@ def main_page() -> None:
         host = ui.input("Host", value="192.168.178.15").classes("w-40")
         port = ui.number("Port", value=4196, format="%d").classes("w-24")
         accessory = ui.select({0: "off (only listen)", **{a: f"{a:02x} {acc.name}" + (" (test)" if a == 0x06 else "")
-                                                          for a, acc in ACCESSORIES.items()}},
+                                                          for a, acc in ACCESSORIES.items()},
+                               PANEL: "02 panel (original unplugged!)"},
                               value=(engine.accessory or 0) if engine.connected else 0x07, label="Accessory").classes("w-56")
         reply = ui.input("Poll reply", value=f"{accessory.value or 0x07:02x} 01 00").classes("w-28")
-        accessory.on_value_change(lambda e: reply.set_value(f"{e.value:02x} 01 00") if e.value else None)
+        accessory.on_value_change(lambda e: reply.set_value("02 10" if e.value == PANEL else f"{e.value:02x} 01 00")
+                                  if e.value else None)
         resume = ui.checkbox("Resume (still ticked)", value=engine.session.resume if engine.session else True).tooltip(
             "After a restart of this tool while the accessory is ticked: answer polls at once instead of "
             "waiting for the master's pages. Must be back within ~10 s, else fault 97 (07) or 96 (06). Power-on "
@@ -266,7 +275,7 @@ def main_page() -> None:
 
     def acc_text(make) -> ui.label:
         """A label that follows the selected accessory; make(address, name) gives its text."""
-        return ui.label().bind_text_from(accessory, "value", lambda v: make(f"{v or 0x07:02x}", ACCESSORIES[v or 0x07].name))
+        return ui.label().bind_text_from(accessory, "value", lambda v: make(f"{v or 0x07:02x}", role_name(v or 0x07)))
 
     def accessory_active() -> bool:
         return engine.connected and (engine.acc_busy
@@ -274,7 +283,18 @@ def main_page() -> None:
 
     def toggle_connect() -> None:
         if engine.connected:
-            if not accessory_active():
+            if engine.accessory == PANEL and engine.session.panel_state == "active":
+                with ui.dialog() as dlg, ui.card():
+                    ui.label("We are the panel 02").classes("font-bold text-red-700")
+                    ui.label("After disconnecting, nothing answers 02. What the master then does is not known yet "
+                             "(with 07 silent it stalled and set a fault). To go back to the original panel: mains "
+                             "off, plug the panel in, mains on. Reconnecting this tool with Resume takes over again.")
+                    with ui.row():
+                        ui.button("Disconnect anyway", on_click=lambda: (dlg.close(), engine.stop())).props("color=red")
+                        ui.button("Cancel", on_click=dlg.close)
+                dlg.open()
+                return
+            if not accessory_active() or engine.accessory == PANEL:
                 engine.stop()
                 return
             with ui.dialog() as dlg, ui.card():
@@ -300,7 +320,9 @@ def main_page() -> None:
         except ValueError:
             ui.notify("Poll reply: hex bytes, e.g. 07 01 00 or 06 01 00", type="negative")
             return
-        if pr is not None and (len(pr) not in (2, 3) or pr[0] != accessory.value):
+        if accessory.value == PANEL:
+            pr = None
+        elif pr is not None and (len(pr) not in (2, 3) or pr[0] != accessory.value):
             ui.notify(f"Poll reply: 2 or 3 bytes, first byte {accessory.value:02x}", type="negative")
             return
         engine.start(host.value, int(port.value), accessory.value or None, pr, out.value, resume.value)
@@ -313,6 +335,25 @@ def main_page() -> None:
     send_sw.on_value_change(set_send)
 
     status = ui.label().classes("font-mono")
+    fans_alarm = ui.label().classes("font-mono font-bold text-white bg-red-700 p-2 rounded")
+    fans_alarm.visible = False
+    with ui.row().classes("items-center"):
+        panel_line = ui.label().classes("font-mono font-bold")
+        take_btn = ui.button("Answer as 02 again ...", on_click=lambda: confirm_take_over()).props("color=red")
+        take_btn.visible = False
+
+    def confirm_take_over() -> None:
+        s = engine.session
+        if not (s and s.panel):
+            return
+        with dialogs, ui.dialog() as dlg, ui.card():
+            ui.label("Answer as 02 again").classes("font-bold")
+            ui.label("Only with the original panel unplugged (mains off). We listen first and answer after 2 "
+                     "polls to 02 went unanswered.")
+            with ui.row():
+                ui.button("Listen and take over", on_click=lambda: (s.panel_take_over(), dlg.close())).props("color=red")
+                ui.button("Cancel", on_click=dlg.close)
+        dlg.open()
     rates = ui.label().classes("font-mono")
     records_html = ui.html("").classes("font-mono text-sm")
 
@@ -347,6 +388,10 @@ def main_page() -> None:
                     return
                 if not e.value and s.power_on_mode is None:
                     return  # switched off by refresh() after it fired
+                if e.value and engine.accessory == PANEL:
+                    ui.notify("Not needed as the panel: switch on from standby with mode 0", type="warning")
+                    arm_sw.value = False
+                    return
                 s.power_on_mode = arm_mode.value if e.value else None
                 s.byte_writes = one_byte.value
                 engine.event(f"power-on mode request {'ARMED: mode ' + str(arm_mode.value) if e.value else 'disarmed'}")
@@ -484,7 +529,10 @@ def main_page() -> None:
             ui.notify("Send is off", type="negative")
             return None
         a = s.addrs[0]
-        if s.pages_by[a] == 0 and not s.resume:
+        if a == PANEL and s.panel_state != "active":
+            ui.notify(f"Not the panel yet ({s.panel_state})", type="negative")
+            return None
+        if a != PANEL and s.pages_by[a] == 0 and not s.resume:
             ui.notify(f"{a:02x} has no poll slot yet (tick {ACCESSORIES[a].name} first)", type="negative")
             return None
         if s.write_job and s.write_job["state"] in ("pending", "requested"):
@@ -510,9 +558,10 @@ def main_page() -> None:
         with dialogs, ui.dialog() as dlg, ui.card():
             ui.label(f"Stop answering for {sec:g} s").classes("font-bold")
             ui.label(f"No poll replies and no page acks from {s.addrs[0]:02x} during the pause. Watch the fault code and "
-                     f"whether it is still polled afterwards. If fault {90 + s.addrs[0]} appears: untick "
-                     f"{ACCESSORIES[s.addrs[0]].name} on the panel "
-                     "(clears it at once).")
+                     f"whether it is still polled afterwards. "
+                     + ("As the panel: unknown what the master does; we answer again after the pause."
+                        if s.addrs[0] == PANEL else f"If fault {90 + s.addrs[0]} appears: untick "
+                        f"{ACCESSORIES[s.addrs[0]].name} on the panel (clears it at once)."))
             with ui.row():
                 ui.button("Pause", on_click=lambda: (s.pause(sec, engine.now_ms()), dlg.close())).props("color=red")
                 ui.button("Cancel", on_click=dlg.close)
@@ -586,6 +635,9 @@ def main_page() -> None:
         if not s:
             return
         addr = s.addrs[0]
+        if addr == PANEL:
+            ui.notify("As the panel there is no leaving: mains off, plug the original panel in, mains on", type="warning")
+            return
         acc = ACCESSORIES[addr]
         with engine.lock:
             r = engine.records.get(acc.record)
@@ -614,6 +666,9 @@ def main_page() -> None:
             ui.notify("No clock broadcast seen yet", type="negative")
             return
         mode = mode_sel.value
+        if s.addrs[0] == PANEL:
+            confirm_panel_mode(s, mode)
+            return
         if one_byte.value and mode != 0:  # 0 (on): only at power-on, accessories are not polled in standby
             confirm_mode_byte(s, mode)
             return
@@ -641,6 +696,42 @@ def main_page() -> None:
                 s.request_write(a, own_page(a, 0x00), 0x01, 0x00, mode_record(s.clock_payload, mode), now)
                 if fan:
                     s.request_write(a, own_page(a, 0x20), 0x01, 0x20, fan, now, queue=True)
+                dlg.close()
+
+            with ui.row():
+                ui.button("Set mode", on_click=go).props("color=red")
+                ui.button("Cancel", on_click=dlg.close)
+        dlg.open()
+
+    def confirm_panel_mode(s, mode: int) -> None:
+        """As the panel: record 00 only, exactly as the original panel writes it (bus time, mode, 01; on = 00 00).
+        The master sets the fan slave itself. On works from standby, because the master polls 02 there too."""
+        cur, run = s.clock_payload[8], s.clock_payload[9]
+        if mode == 0 and run == 1:
+            reason = "the unit is running already"
+        elif mode == 0 or (mode == 8 and cur != 8):
+            reason = None
+        elif mode == 8:
+            reason = "the unit is in standby already"
+        elif run == 0:
+            reason = "not running (run 0): switch on first (mode 0), stages need run 1"
+        else:
+            reason = None
+        if reason:
+            ui.notify(f"Mode {mode}: {reason}", type="negative")
+            return
+        data = mode_record(s.clock_payload, mode)
+        with dialogs, ui.dialog() as dlg, ui.card():
+            ui.label(f"As the panel: mode {mode} = {MODES[mode]}").classes("font-bold")
+            ui.label(f"current: {s.last_clock}, fault {fault_text(s.fault)}").classes("font-mono")
+            handshake(s, 0x00)
+            ui.label(f"data frame: 01 11 04 00 {data.hex(' ')}").classes("font-mono")
+            ui.label({0: "On: the master scans, sends its pages and starts the fans after about 15 s (run 1).",
+                      8: "Standby: the master stops the fans about 6 s later (run 0)."}.get(
+                mode, "The master forwards the mode to the fan slave itself.")).classes("text-xs")
+
+            def go() -> None:
+                s.request_write(PANEL, 0x00, 0x01, 0x00, mode_record(s.clock_payload, mode), engine.now_ms())
                 dlg.close()
 
             with ui.row():
@@ -756,6 +847,22 @@ def main_page() -> None:
             status.text = (f"{'CONNECTED' if engine.connected else 'not connected'}   clock {s.last_clock}   "
                            f"fault {fault_text(fault)}   send {'ON' if engine.send else 'off'}")
             rates.text = "polls/s: " + "  ".join(f"{a}={n}" for a, n in sorted(engine.rates.items()))
+            panel_line.text = ("" if not s.panel else
+                               f"PANEL 02: {s.panel_state}"
+                               + ("" if engine.send else " (Send off: nothing goes out)")
+                               + f"   polls to 02 unanswered: {s.p02_missed}"
+                               + (f"   write-back pending: {s.echo['what']}" if s.echo else ""))
+            take_btn.visible = bool(s.panel and s.panel_state == "silent")
+            lost = s.fans_lost
+            if lost and not fans_alarm.visible:
+                ui.notify("Fan modules 04/05 no longer polled: the master does not control the fans", type="negative",
+                          timeout=0, close_button=True)
+            fans_alarm.visible = lost
+            if lost:
+                fans_alarm.text = (f"FANS UNCONTROLLED: no poll to 04/05 for {s.quiet_seconds} s, unit not in standby, "
+                                   f"fault {fault_text(s.fault)}. The fans keep their last level. Mains cycle needed"
+                                   + (" - keep this GUI answering as 02 (Send on) during the cycle." if s.panel else
+                                      ", with every registered device answering at start-up."))
             job = s.write_job
             probe_state.text = ("probe: none" if not s.probe else
                                 f"probe: {'running, gap ' + str(s.probe.gaps) if s.probe.active else s.probe.result}")
