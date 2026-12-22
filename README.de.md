@@ -89,8 +89,9 @@ Fan-Slave-Kommunikationsfehler. Schreiben auf XOR funktioniert jetzt anders,
 als eigenes Busgerät; siehe
 [Schreibzugang über EWT-Klappe](#schreibzugang-über-ewt-klappe-beta-tft-panel).
 
-**CRC16-Beta:** [2026.11.26b1](https://github.com/BenPru/novus300_Rs485/releases/tag/2026.11.26b1)
-auf `beta/crc16-rd` ist die CRC16/TFT-Beta, kein XOR-Update. Sie trennt gewählten
+**CRC16/TFT-Beta:** Die Änderungen aus
+[2026.11.26b1](https://github.com/BenPru/novus300_Rs485/releases/tag/2026.11.26b1)
+sind ab 2026.12.22b2 enthalten; XOR-Anlagen betreffen sie nicht. Das CRC16-Profil trennt gewählten
 Modus (`0x29`) und angewendeten Modus (`0x27`), berücksichtigt Boost als
 Überlagerung und liest Startwerte hinter `0x2A`–`0x2D`. Beide Modusrohwerte
 stehen in der Diagnose und werden gespeichert. Solange `0x29` noch nicht

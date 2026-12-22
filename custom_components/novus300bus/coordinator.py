@@ -122,6 +122,8 @@ PERSISTED_KEYS = {
     *COUNTER_ENTITY_IDS,
     "ventilation_mode",
     "ventilation_mode_raw",
+    "selected_mode_raw",
+    "applied_mode_raw",
     *SETTING_REGISTERS.values(),
 }
 
@@ -312,6 +314,8 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
             # A stored one may be a CRC16 half percent the XOR form would round, then write.
             counters = {k: v for k, v in counters.items() if k not in FAN_IMBALANCE_KEYS}
         if counters:
+            if not self.read_only:  # CRC16 registers; the XOR parser has none
+                self._parser.restore_mode_registers(counters)
             raw_mode = counters.get("ventilation_mode_raw")
             if isinstance(raw_mode, int):
                 modes = TFT_MODES if self.read_only else VENTILATION_MODES

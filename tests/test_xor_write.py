@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.novus300bus.config_flow import NovusOptionsFlow
+from custom_components.novus300bus.protocol import NovusFrameParser
 from custom_components.novus300bus.xor_protocol import NovusXorParser
 from custom_components.novus300bus.xor_responder import POLL_REPLY, XorResponder, build
 
@@ -594,11 +595,26 @@ class RestoreTest(unittest.IsolatedAsyncioTestCase):
         for profile, expected in (("xor", None), ("crc16", 0.5)):
             co = coordinator()
             co._config = {"hardware_profile": profile}
+            co._parser = NovusXorParser() if profile == "xor" else NovusFrameParser()
             co._counter_store.async_load = AsyncMock(return_value=dict(stored))
             co.async_set_updated_data = Mock()
             await co._async_restore_counters()
             self.assertEqual(co._values.get("fan_level_1_imbalance"), expected, profile)
             self.assertEqual(co._values["operating_time"], 100.0)
+
+    async def test_xor_starts_with_saved_crc16_mode_registers_and_ignores_them(self):
+        """After a change from the CRC16 profile: no error, and only the XOR mode counts."""
+        co = coordinator()
+        co._config = {"hardware_profile": "xor", "xor_panel": "tft"}
+        co._parser = NovusXorParser(panel="tft")
+        co._counter_store.async_load = AsyncMock(return_value={
+            "selected_mode_raw": 6, "applied_mode_raw": 1, "ventilation_mode_raw": 2})
+        await co._async_restore_counters()
+        self.assertEqual(co.data["ventilation_mode"], "level_2")
+        page = build(0x04, 0x04, b"\x00\x03" + bytes(15))  # fan page 00, TFT level 3
+        for reading in co._parser.feed(page):
+            co._async_publish(dict(reading))
+        self.assertEqual(co.data["ventilation_mode"], "level_3")
 
 
 class XorSettingsFlowTest(unittest.IsolatedAsyncioTestCase):

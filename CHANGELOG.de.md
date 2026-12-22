@@ -2,6 +2,11 @@
 
 Versionierung als Datum: `JAHR.MONAT.TAG`. English: [CHANGELOG.md](CHANGELOG.md)
 
+## 2026.12.22b2
+
+- **Die CRC16/TFT-Beta 2026.11.26b1 ist enthalten:** Starteinstellungen werden über die Register `0x2A`–`0x2D` hinaus gelesen, der gewählte Modus (`0x29`) wird vom angewendeten (`0x27`) getrennt, und Stoßlüftung überlagert den gewählten Modus. Einzelheiten unten unter 2026.11.26b1. Der Decoder ist gegenüber dieser Beta unverändert.
+- Die gespeicherten CRC16-Modusregister werden nur mit dem CRC16-Profil wiederhergestellt; XOR-Anlagen ignorieren sie.
+
 ## 2026.12.22b1
 
 - **Ein abgebrochener XOR-Schreibvorgang wird nicht mehr gesendet:** Wird der Aufruf abgebrochen, bevor die Anlage das Schreiben freigibt, wird er zurückgezogen; eine noch folgende Freigabe bleibt unbeantwortet. Nach der Freigabe kann er noch hinausgehen.
@@ -65,6 +70,21 @@ Versionierung als Datum: `JAHR.MONAT.TAG`. English: [CHANGELOG.md](CHANGELOG.md)
 - **86 Offline-Regressionstests** einschließlich Schreibschutz bestanden. Alle zwölf Mitschnitte aus Ticket #10 mit vier Blockgrößen nachgespielt (64 Prüfungen über 16 Datenströme); bisherige Werte bleiben erhalten.
 - Diese Version über HACS installieren, XOR-Profil beibehalten, **nur HA** neu starten. Vorhandene Tests nicht wiederholen; optional das natürliche Stoßlüftungsende aufzeichnen.
 - [Installation und Aufzeichnung](docs/DIAGNOSTICS.de.md#xor-beta-20261128b1).
+
+## 2026.11.26b1 — CRC16/TFT-Beta
+
+### Highlights
+- Startwerte der 2019er TFT-Anlage **17/33/100 %** sowie Boost-/Abwesenheitsdauer lesen: Register `0x2A`–`0x2D` mit je einem Datenbyte ergänzt.
+- **Gewählten Modus `0x29`** vom **angewendeten Modus `0x27`** trennen: Zeitautomatik bleibt Automatik, auch wenn gerade Stufe 1 läuft; Boost überlagert den gewählten Modus vorübergehend.
+- Komponentenkennungen der 2019er Anlage, wahrscheinliche, aber unbestätigte RD-Generation, Panel-Slot `04` und fehlenden Schreibslot der Standard-Bridge dokumentiert.
+
+### Kompatibilität und Sicherheit
+- Eigener Zweig `beta/crc16-rd`, kein Update der LED/XOR-Beta `2026.11.24b1`. Stable/latest bleibt `2026.11.21`.
+- Beide Modusrohwerte speichern und Parserzustand wiederherstellen, einschließlich Rückfall für ältere Speicher mit nur `ventilation_mode_raw`. Restaurierte Daten bleiben vorläufig; bis zum ersten `0x29` gilt die bisherige `0x27`-Rückmeldung.
+- **Keine Änderungen an Bridge, Schreibslot, Parität, Einschalttelegramm oder Imbalanceskalierung.** Den beigefügten FF-Slot-Schreiber nicht übernommen: TCP-Telegrammaufteilung, veraltete Befehle, Duplikate, Slot-Aktualität und Rückstau sind noch problematisch. Die etwa 15 s Statuswechsel nach externem Modusschreiben bleiben ungeklärt. Hardware aus Ticket #11 vorerst nur lesend betreiben.
+- Keine gemessene Drehzahl oder null Luftstrom im Abwesenheitsmodus aus Modusbytes ableiten. Steuerung und Entitätskennungen der Referenzanlage bleiben erhalten; bekannte Panel-Synchronisationsprobleme bestehen weiter.
+- Beigefügter Code: **21 Tests bestanden**; zehn zusätzliche Offlineprüfungen reproduzieren Fehler/Grenzen. Integration: **69 Regressionstests bestanden**. Alle sechs Mitschnitte aus Ticket #11 mit vier Blockgrößen nachgespielt; sechs Referenzmitschnitte behalten vorhandene Werte und Moduswechsel, ergänzt um weitere Startwerte.
+- Gewählte Beta über HACS installieren und **nur Home Assistant**, nicht die Lüftung, neu starten. Kein Bridge-Update erforderlich.
 
 ## 2026.11.24b1 (Beta)
 

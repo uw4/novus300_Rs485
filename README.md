@@ -84,8 +84,9 @@ unit showed a fan-slave communication fault. Writing on XOR now works
 differently, as its own bus device; see
 [Write access via EWT-Klappe](#write-access-via-ewt-klappe-beta-tft-panel).
 
-**CRC16 beta:** [2026.11.26b1](https://github.com/BenPru/novus300_Rs485/releases/tag/2026.11.26b1)
-on `beta/crc16-rd` is the CRC16/TFT beta, not an XOR update. It separates selected
+**CRC16/TFT beta:** the changes of
+[2026.11.26b1](https://github.com/BenPru/novus300_Rs485/releases/tag/2026.11.26b1)
+are included from 2026.12.22b2; they do not affect XOR units. The CRC16 profile separates selected
 mode (`0x29`) from applied mode (`0x27`), preserves boost as an overlay and
 decodes startup settings after `0x2A`–`0x2D`. Both raw mode values appear in
 diagnostics and are persisted. Before `0x29` has been observed, legacy `0x27`
