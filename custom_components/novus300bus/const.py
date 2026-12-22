@@ -44,6 +44,10 @@ CONF_TINKERFORGE_HOST: Final = "tinkerforge_host"
 CONF_TINKERFORGE_PORT: Final = "tinkerforge_port"
 CONF_TINKERFORGE_UID: Final = "tinkerforge_uid"
 CONF_FAN_AUTOMATIC_ENTITY: Final = "fan_automatic_entity"
+# XOR over the network: reconnect after this many seconds without a byte. A converter that
+# restarts (e.g. with the unit's mains) leaves the open connection dead without any notice.
+# A powered unit is quiet for 5.0 s at most: from switching on in standby to its device scan.
+XOR_SILENCE_RECONNECT: Final = 6.0
 CONF_DAILY_TIME_SYNC: Final = "daily_time_sync"  # CRC16 only
 # XOR: a separate opt-in, off by default, so that a saved or default CRC16 option never writes.
 CONF_XOR_DAILY_TIME_SYNC: Final = "xor_daily_time_sync"

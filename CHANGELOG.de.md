@@ -2,6 +2,11 @@
 
 Versionierung als Datum: `JAHR.MONAT.TAG`. English: [CHANGELOG.md](CHANGELOG.md)
 
+## 2026.12.22b3
+
+- **XOR über das Netzwerk: neu verbinden nach 6 s ohne Busdaten.** Startet der Konverter neu, z. B. zusammen mit der Netzspannung der Anlage, kann die offene Verbindung ohne jeden Hinweis tot bleiben. Home Assistant zeigte dann keine neuen Werte mehr und antwortete bis zu seinem Neustart nicht mehr an `07`. Eine eingeschaltete Anlage ist in allen Mitschnitten höchstens 5,0 s still (vom Einschalten aus dem Standby bis zur Gerätesuche). Bei ausgeschalteter Netzspannung wird weiter versucht und nur der erste und jeder 10. Versuch protokolliert. Die Diagnose zeigt `silence_reconnects`. USB-Adapter und das CRC16-Profil sind unverändert.
+- **XOR-Werkzeug:** Keep-alive, GUI und `novus_bus.py` verbinden sich nach 5 s ohne Daten neu; die GUI kann für einen Test das TFT-Bedienteil (`02`) ersetzen und warnt, wenn die Lüftermodule nicht mehr abgefragt werden. `novus_keepalive.py` und `novus_bus.py` erneut auf das Gerät mit dem Keep-alive kopieren und den Dienst neu starten.
+
 ## 2026.12.22b2
 
 - **Die CRC16/TFT-Beta 2026.11.26b1 ist enthalten:** Starteinstellungen werden über die Register `0x2A`–`0x2D` hinaus gelesen, der gewählte Modus (`0x29`) wird vom angewendeten (`0x27`) getrennt, und Stoßlüftung überlagert den gewählten Modus. Einzelheiten unten unter 2026.11.26b1. Der Decoder ist gegenüber dieser Beta unverändert.

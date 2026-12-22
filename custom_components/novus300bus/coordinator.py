@@ -31,6 +31,7 @@ from .const import (
     LEGACY_PROFILE_XOR_TFT,
     PROFILE_XOR,
     XOR_PROFILES,
+    XOR_SILENCE_RECONNECT,
     XOR_WRITE_AVAILABLE,
     CONF_AWAY_DURATION_MINUTES,
     CONF_BAUDRATE,
@@ -145,6 +146,8 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
     """Read bus frames continuously in a dedicated serial thread."""
 
     _realcom_blocked = False  # the responder is silenced: the connection is REAL_COM
+    _quiet_reconnects = 0  # XOR connections in a row that ended or failed without bus data
+    _silence_reconnects = 0  # all reconnects for lack of data, for diagnostics
 
     def __init__(
         self, hass: HomeAssistant, config: dict[str, Any], entry_id: str
@@ -271,6 +274,7 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
                 **self._parser.diagnostics(),
                 "write_available": XOR_WRITE_AVAILABLE,
                 "write_enabled": self.xor_write_enabled,
+                "silence_reconnects": self._silence_reconnects,
                 "write_blocked_realcom": self.xor_write_enabled and self._uses_realcom(),
                 "daily_clock_sync": self.daily_time_sync,
                 "foreign_07": self._foreign_07,
@@ -369,6 +373,19 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
                 raise HomeAssistantError("The Novus serial reader did not stop")
         await self._counter_store.async_save(self._persisted_values())
 
+    def _log_disconnect(self, text: str, *args: object) -> None:
+        """Warn about a lost connection; on XOR only the first and every 10th time in a row.
+
+        With the unit's mains off, no connection brings data until it is back.
+        """
+        if self.read_only:
+            self._quiet_reconnects += 1
+            if self._quiet_reconnects > 1 and self._quiet_reconnects % 10:
+                return
+            text += " (%d in a row without bus data)"
+            args = (*args, self._quiet_reconnects)
+        LOGGER.warning(text, *args)
+
     def _read_serial(self) -> None:
         """Read and decode the serial byte stream until stopped."""
         parity = (
@@ -377,6 +394,7 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
             else serial.PARITY_NONE
         )
         while not self._stop_event.is_set():
+            silent = False
             try:
                 port = self._config[CONF_SERIAL_PORT]
                 if port.startswith("socket://"):
@@ -404,10 +422,18 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
                         self._serial = serial_port
                         self._transport = transport
                     LOGGER.info("Connected to Novus bus at %s", serial_port.port)
+                    last_data = monotonic()
                     while not self._stop_event.is_set():
                         data = serial_port.read(serial_port.in_waiting or 1)
                         if not data:
+                            if (
+                                self.read_only and transport is not None
+                                and monotonic() - last_data > XOR_SILENCE_RECONNECT
+                            ):
+                                silent = True
+                                break
                             continue
+                        last_data = monotonic()
                         timestamp = dt_util.utcnow().isoformat()
                         self.raw_log.append((timestamp, data.hex()))
                         self.passive_recording.feed(data, timestamp)
@@ -421,19 +447,32 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
                                     mac.hex(":") if mac else "unknown",
                                 )
                             if not data:
-                                continue
+                                continue  # e.g. only the REAL_COM registration
+                        if self._quiet_reconnects:
+                            LOGGER.info(
+                                "Novus bus data again after %d attempts", self._quiet_reconnects
+                            )
+                            self._quiet_reconnects = 0
                         for readings in self._parser.feed(data):
                             self.hass.loop.call_soon_threadsafe(
                                 self._async_publish, dict(readings)
                             )
             except (OSError, serial.SerialException) as err:
                 if not self._stop_event.is_set():
-                    LOGGER.warning("Novus serial reader disconnected: %s", err)
+                    self._log_disconnect("Novus serial reader disconnected: %s", err)
                     self._stop_event.wait(5)
             finally:
                 with self._serial_lock:
                     self._serial = None
                     self._transport = None
+            if silent:
+                self._silence_reconnects += 1
+                self._log_disconnect(
+                    "No data from the Novus bus for %d s: reconnecting "
+                    "(converter restarted, or the unit's mains is off)", XOR_SILENCE_RECONNECT
+                )
+                if self._quiet_reconnects > 1:  # the first time at once
+                    self._stop_event.wait(2)
 
     def _uses_realcom(self) -> bool:
         """Whether the current connection is REAL_COM: nothing is sent on it (XOR)."""
