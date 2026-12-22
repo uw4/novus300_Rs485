@@ -16,6 +16,9 @@ LEGACY_PROFILE_XOR_TFT: Final = "xor_tft"
 CONF_XOR_PANEL: Final = "xor_panel"
 # XOR, TFT panel: answer 07 (EWT-Klappe) and write through it; off unless the user enables it.
 CONF_XOR_WRITE: Final = "xor_write"
+# False makes a strictly read-only XOR build: nothing is ever sent on the XOR bus, a saved
+# xor_write option is ignored and its dialog is hidden. The CRC16 profile is not affected.
+XOR_WRITE_AVAILABLE: Final = True
 # XOR beta sensors that are not created (and are removed from the registry): the
 # per-second ones stay in diagnostics; on the TFT panel the stage and mode are shown
 # by the mode select instead.

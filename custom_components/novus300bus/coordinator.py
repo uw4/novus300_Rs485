@@ -31,6 +31,7 @@ from .const import (
     LEGACY_PROFILE_XOR_TFT,
     PROFILE_XOR,
     XOR_PROFILES,
+    XOR_WRITE_AVAILABLE,
     CONF_AWAY_DURATION_MINUTES,
     CONF_BAUDRATE,
     CONF_BOOST_DURATION_MINUTES,
@@ -210,7 +211,7 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
     @property
     def xor_write_enabled(self) -> bool:
         """Return whether HA answers 07 and writes through it (XOR, TFT panel, opted in)."""
-        return self.xor_tft and bool(self._config.get(CONF_XOR_WRITE, False))
+        return XOR_WRITE_AVAILABLE and self.xor_tft and bool(self._config.get(CONF_XOR_WRITE, False))
 
     @property
     def xor_tft(self) -> bool:
@@ -231,6 +232,8 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
     def ensure_writable(self) -> None:
         """Fail before any transmission or optimistic local mutation."""
         if self.read_only:
+            if not XOR_WRITE_AVAILABLE:
+                raise HomeAssistantError("This build is read-only on the XOR bus")
             raise HomeAssistantError(
                 "The XOR profile is read-only here; with the TFT panel, enable write access "
                 "via EWT-Klappe in the integration options"
@@ -252,6 +255,7 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
                 responder = None if self._responder is None else self._responder.diagnostics()
             return {
                 **self._parser.diagnostics(),
+                "write_available": XOR_WRITE_AVAILABLE,
                 "write_enabled": self.xor_write_enabled,
                 "foreign_07": self._foreign_07,
                 "answers_07": self._answers_07(),
@@ -459,6 +463,8 @@ class NovusCoordinator(DataUpdateCoordinator[dict[str, NovusValue]]):
 
     def _write_reply(self, frame: bytes) -> None:
         """Reader thread: send a 07 reply on the open connection."""
+        if not XOR_WRITE_AVAILABLE:
+            return  # no responder exists then; the last gate before the port
         with self._serial_lock:
             serial_port, transport = self._serial, self._transport
             if serial_port is None:

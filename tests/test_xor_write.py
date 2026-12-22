@@ -17,6 +17,15 @@ POLL07 = build(0x07, 0x01)
 FOREIGN_REPLY = build(0x01, 0x02, b"\x07\x01\x00")
 
 
+
+def setUpModule():
+    """These tests need write access, also when run in a read-only build."""
+    for module in ("coordinator", "config_flow"):
+        patcher = patch(f"custom_components.novus300bus.{module}.XOR_WRITE_AVAILABLE", True)
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
+
+
 class FakePort:
     port = "socket://192.0.2.1:4196"
 

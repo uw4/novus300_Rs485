@@ -1,13 +1,13 @@
-"""Replay every local XOR recording through the integration's decoder.
+"""Replay XOR recordings through the integration's decoder.
 
-The recordings are not in Git. They are read from NOVUS_CAPTURES (directories separated
-by os.pathsep) or from novus_v1_tool/captures; without them these tests are skipped.
-
-- `*.log`: novus_bus.py / novus_timing.py records (<d time><H length><bytes>), TFT unit
-- `*.bin`: raw byte stream, TFT unit
-- `*.json`: Home Assistant diagnostics with a passive recording or the raw bus log;
-  files in a folder named `issue10` are from the LED unit of issue #10, those in
-  `issue10_tft` from the second TFT unit reported there, all others from the first TFT unit.
+- `tests/fixtures/xor/*.txt`: anonymized extracts in Git, always replayed (see the README there)
+- private recordings, not in Git: read from NOVUS_CAPTURES (directories separated by
+  os.pathsep) or from novus_v1_tool/captures; tests that need them are skipped without them.
+  - `*.log`: novus_bus.py / novus_timing.py records (<d time><H length><bytes>), TFT unit
+  - `*.bin`: raw byte stream, TFT unit
+  - `*.json`: Home Assistant diagnostics with a passive recording or the raw bus log;
+    files in a folder named `issue10` are from the LED unit of issue #10, those in
+    `issue10_tft` from the second TFT unit reported there, all others from the first TFT unit.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from custom_components.novus300bus.xor_responder import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "tests" / "fixtures" / "xor"
 LED_FOLDERS = {"issue10"}
 RECORD = struct.Struct("<dH")
 YEAR = 365 * 86400
@@ -48,15 +49,35 @@ def capture_dirs() -> list[Path]:
     return [ROOT / "novus_v1_tool" / "captures"]
 
 
-def recordings() -> list[Path]:
+def private_recordings() -> list[Path]:
     found = []
     for directory in capture_dirs():
         if directory.is_dir():
             found += [
                 p for p in sorted(directory.rglob("*"))
-                if p.suffix in (".log", ".bin", ".json") and p.is_file()
+                if p.suffix in (".log", ".bin", ".json") and p.is_file() and p.stat().st_size
             ]
     return found
+
+
+def recordings() -> list[Path]:
+    return sorted(FIXTURES.glob("*.txt")) + private_recordings()
+
+
+def timed_chunks(path: Path):
+    """Yield (seconds, received bytes) of a recording with receive times."""
+    if path.suffix == ".txt":
+        for line in path.read_text().splitlines():
+            if line and not line.startswith("#"):
+                t, data = line.split()
+                yield float(t), bytes.fromhex(data)
+        return
+    raw, pos = path.read_bytes(), 0
+    while pos + RECORD.size <= len(raw):
+        t, size = RECORD.unpack_from(raw, pos)
+        pos += RECORD.size
+        yield t, raw[pos : pos + size]
+        pos += size
 
 
 def chunks(path: Path):
@@ -71,25 +92,17 @@ def chunks(path: Path):
     elif path.suffix == ".bin":
         yield path.read_bytes()
     else:
-        raw, pos = path.read_bytes(), 0
-        while pos + RECORD.size <= len(raw):
-            _, size = RECORD.unpack_from(raw, pos)
-            pos += RECORD.size
-            yield raw[pos : pos + size]
-            pos += size
+        for _, data in timed_chunks(path):
+            yield data
 
 
 def timed_frames(path: Path):
-    """Yield (seconds, frame) of a GUI recording (.log: every chunk has its receive time)."""
+    """Yield (seconds, frame) of a fixture or GUI recording (each chunk has its time)."""
     frames: list[bytes] = []
     parser = NovusXorParser(on_frame=frames.append)
     transport = TransportDecoder()
-    raw, pos = path.read_bytes(), 0
-    while pos + RECORD.size <= len(raw):
-        t, size = RECORD.unpack_from(raw, pos)
-        pos += RECORD.size
-        parser.feed(transport.feed(raw[pos : pos + size]))
-        pos += size
+    for t, data in timed_chunks(path):
+        parser.feed(transport.feed(data))
         for frame in frames:
             yield t, frame
         frames.clear()
@@ -132,6 +145,8 @@ class ResponderReplay:
 
 
 def expected_panel(path: Path) -> str:
+    if path.parent == FIXTURES:
+        return PANEL_LED if path.name.startswith("led_") else PANEL_TFT
     return PANEL_LED if LED_FOLDERS & set(path.parts) else PANEL_TFT
 
 
@@ -192,8 +207,62 @@ def find(name: str) -> Path | None:
     return next((p for p in recordings() if p.name == name), None)
 
 
-@unittest.skipUnless(recordings(), "no local recordings (set NOVUS_CAPTURES)")
+NO_PRIVATE = "no private recordings (set NOVUS_CAPTURES)"
+
+
+class FixtureTest(unittest.TestCase):
+    """The extracts in Git show what their names say, in this order."""
+
+    def changes(self, name: str, key: str) -> list:
+        parser, transport, found = NovusXorParser(), TransportDecoder(), []
+        for chunk in chunks(FIXTURES / name):
+            for reading in parser.feed(transport.feed(chunk)):
+                if key in reading and found[-1:] != [reading[key]]:
+                    found.append(reading[key])
+        self.assertEqual(parser.panel, expected_panel(FIXTURES / name))
+        self.realcom = transport.realcom
+        return found
+
+    def test_modes_and_restart(self):
+        name = "tft_modes_and_restart.txt"
+        self.assertEqual(self.changes(name, "ventilation_mode"), [
+            "level_1", "level_2", "level_3", "boost", "automatic", "boost", "level_3",
+            "level_2", "level_1", "away", "level_1", "standby", "level_1",
+        ])
+        self.assertEqual(
+            self.changes(name, "run_state"), ["running", "stopped", "starting", "running"]
+        )
+
+    def test_ewt_fault_97(self):
+        name = "tft_ewt_fault_97.txt"
+        self.assertEqual(self.changes(name, "xor_fault_code"), [0, 97, 0])
+        self.assertEqual(self.changes(name, "xor_ewt_enabled"), [True, False])
+
+    def test_frost_stop(self):
+        name = "tft_frost_stop.txt"
+        self.assertEqual(self.changes(name, "message"), ["none", "supply_air_too_low", "none"])
+        self.assertEqual(self.changes(name, "run_state"), ["running", "starting", "running"])
+
+    def test_write_from_07(self):
+        path = FIXTURES / "tft_write_from_07.txt"
+        self.assertEqual(self.changes(path.name, "ventilation_mode"), ["level_1", "level_2"])
+        frames = [frame for _, frame in timed_frames(path)]
+        self.assertGreater(sum(f[:3] == b"\x07\x00\x01" for f in frames), 100)
+        self.assertEqual(sum(f[0] == 0x07 and f[2] == 0x03 for f in frames), 1)
+
+    def test_realcom(self):
+        self.assertEqual(self.changes("tft_realcom.txt", "ventilation_mode"), ["level_1"])
+        self.assertTrue(self.realcom)
+
+    def test_dates_are_anonymized(self):
+        for path in FIXTURES.glob("*.txt"):
+            with self.subTest(fixture=path.name):
+                dates = {value[:10] for value in self.changes(path.name, "xor_clock")}
+                self.assertEqual(dates, {"2026-01-05"})
+
+
 class RecordingReplayTest(unittest.TestCase):
+    @unittest.skipUnless(private_recordings(), NO_PRIVATE)
     def test_both_units_are_present(self):
         panels = {expected_panel(p) for p in recordings()}
         self.assertEqual(panels, {PANEL_LED, PANEL_TFT}, "need TFT and LED recordings")
@@ -217,7 +286,8 @@ class RecordingReplayTest(unittest.TestCase):
                 flags = replay(path).panel_flags
                 self.assertLessEqual({PANEL_FLAGS.get(f) for f in flags}, {expected_panel(path)})
                 seen |= flags
-        self.assertEqual(seen, set(PANEL_FLAGS))
+        if private_recordings():
+            self.assertEqual(seen, set(PANEL_FLAGS))
 
     def test_framing_loses_almost_nothing(self):
         for path in recordings():
@@ -355,13 +425,12 @@ if __name__ == "__main__":
     unittest.main()
 
 
-@unittest.skipUnless([p for p in recordings() if p.suffix == ".log"], "no timed recordings")
 class ResponderDryRunTest(unittest.TestCase):
     """The 07 responder over every GUI recording: what would Home Assistant have sent?"""
 
     @classmethod
     def setUpClass(cls):
-        cls.runs = {p.name: ResponderReplay(p) for p in recordings() if p.suffix == ".log"}
+        cls.runs = {p.name: ResponderReplay(p) for p in recordings() if p.suffix in (".log", ".txt")}
 
     def test_only_07_is_answered_and_never_a_scan_poll(self):
         for name, run in self.runs.items():
@@ -379,7 +448,7 @@ class ResponderDryRunTest(unittest.TestCase):
             name for name, run in self.runs.items()
             if run.polls_07 == len(run.scan_polls) and not run.responder.stats["pages"]
         ]
-        self.assertGreaterEqual(len(quiet), 5)
+        self.assertGreaterEqual(len(quiet), 5 if private_recordings() else 1)
         for name in quiet:
             with self.subTest(recording=name):
                 self.assertEqual(self.runs[name].replies, [])
@@ -395,7 +464,8 @@ class ResponderDryRunTest(unittest.TestCase):
 
     def test_recorded_grants_answer_our_requests(self):
         runs = [run for run in self.runs.values() if run.grants]
-        self.assertGreaterEqual(sum(run.grants for run in runs), 30)
+        private = bool(private_recordings())
+        self.assertGreaterEqual(sum(run.grants for run in runs), 30 if private else 1)
         wake = []
         for run in runs:
             for job, after_scan in run.jobs:
@@ -411,7 +481,7 @@ class ResponderDryRunTest(unittest.TestCase):
         self.assertTrue(all(job.record == 0x00 for job in failed))  # only the wake (record 00)
         self.assertLessEqual(len(failed), 1)
         sent = sum(job.state == "sent" for run in runs for job, _ in run.jobs)
-        self.assertGreaterEqual(sent, 35)
+        self.assertGreaterEqual(sent, 35 if private else 1)
 
 
 class Watch07RecordingTest(unittest.TestCase):

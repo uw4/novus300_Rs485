@@ -18,6 +18,7 @@ from .const import (
     DEFAULT_HARDWARE_PROFILE,
     HARDWARE_PROFILES,
     XOR_PROFILES,
+    XOR_WRITE_AVAILABLE,
     CONF_AWAY_DURATION_MINUTES,
     CONF_BAUDRATE,
     CONF_DAILY_TIME_SYNC,
@@ -413,7 +414,10 @@ class NovusOptionsFlow(config_entries.OptionsFlow):
         return self.async_show_menu(
             step_id="init",
             menu_options=(
-                (["general", "xor_write"] if self._xor_tft else ["general"])
+                (
+                    ["general", "xor_write"] if self._xor_tft and XOR_WRITE_AVAILABLE
+                    else ["general"]
+                )
                 if self._read_only else ["general", "plant", "bypass", "advanced"]
             ),
         )
@@ -518,6 +522,8 @@ class NovusOptionsFlow(config_entries.OptionsFlow):
         coordinator = getattr(self._config_entry, "runtime_data", None)
         if coordinator is None or not coordinator.xor_tft:
             return self.async_abort(reason="not_loaded")
+        if not XOR_WRITE_AVAILABLE:
+            return self.async_abort(reason="read_only")
         german = self._german()
         enabled = bool(self._value(CONF_XOR_WRITE, False))
         errors: dict[str, str] = {}
